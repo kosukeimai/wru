@@ -698,7 +698,7 @@ predict_race_embedding <- function(
     unmatched_surnames <- unique(embed_key[embed_mask])
 
     message("Embedding ", length(unmatched_surnames), " unique unmatched surnames...")
-    embeddings <- ebisg_embed_names(unmatched_surnames, transformer = cfg$transformer)
+    embeddings <- ebisg_embed_names(unmatched_surnames, transformer = cfg$transformer, st_kwargs = cfg$st_kwargs)
     mlp_path   <- if (is.null(cfg$tag)) cfg$surname_mlp else file.path(model_dir, cfg$surname_mlp)
     probs_6    <- ebisg_predict_mlp(embeddings, mlp_path)
     probs_5    <- map_6class_to_5class(probs_6)
@@ -753,7 +753,7 @@ predict_race_embedding <- function(
       embed_key_first <- embed_string(original_firstnames)
       unmatched_firstnames <- unique(embed_key_first[embed_first_mask])
 
-      embeddings_fn <- ebisg_embed_names(unmatched_firstnames, transformer = cfg$transformer)
+      embeddings_fn <- ebisg_embed_names(unmatched_firstnames, transformer = cfg$transformer, st_kwargs = cfg$st_kwargs)
       fn_mlp_path   <- if (is.null(cfg$tag)) cfg$firstname_mlp else file.path(model_dir, cfg$firstname_mlp)
       probs_6_fn    <- ebisg_predict_mlp(embeddings_fn, fn_mlp_path)
       probs_5_fn    <- map_6class_to_5class(probs_6_fn)
@@ -770,19 +770,23 @@ predict_race_embedding <- function(
     }
   }
 
-  ## Optional full-name model (experimental). options(wru.ebisg_fullname =
-  ## list(mlp = <path to .pt>, margin = <5-vector: race mix of the model's
-  ## training data>, scope = "unmatched" or "all")). The model maps the
-  ## embedding of "FIRST MIDDLE LAST" to Pr(Race | full name). For rows in
-  ## scope (surname unmatched after cleaning, or all rows), the surname factor
-  ## is replaced by Pr(Race | full name) / margin and the first/middle factors
-  ## are set to 1, so the full name enters the formula once.
-  fn_opt <- getOption("wru.ebisg_fullname", NULL)
-  if (!is.null(fn_opt)) {
+  ## Optional full-name model (custom ebisg.model with fullname_mlp,
+  ## fullname_margin = race mix of its training data, fullname_scope =
+  ## "unmatched" or "all"). The model maps the embedding of "FIRST MIDDLE LAST"
+  ## to Pr(Race | full name). For rows in scope (surname unmatched after
+  ## cleaning, or all rows), the surname factor is replaced by
+  ## Pr(Race | full name) / fullname_margin and the first/middle factors are
+  ## set to 1, so the full name enters the formula once.
+  if (!is.null(cfg$fullname_mlp)) {
+    fn_opt <- list(
+      mlp = if (is.null(cfg$tag)) cfg$fullname_mlp else file.path(ebisg_data_preflight(cfg), cfg$fullname_mlp),
+      margin = if (is.null(cfg$fullname_margin)) unname(race.margin) else cfg$fullname_margin,
+      scope = if (is.null(cfg$fullname_scope)) "unmatched" else cfg$fullname_scope
+    )
     if (!all(c("first", "middle") %in% names(voter.file))) {
       stop("The full-name model needs columns named 'first' and 'middle'.")
     }
-    scope <- if (is.null(fn_opt$scope)) "unmatched" else fn_opt$scope
+    scope <- fn_opt$scope
     nz <- function(x) { x <- toupper(as.character(x)); x[is.na(x)] <- ""; x }
     full_key <- gsub("[[:space:]]+", " ", trimws(paste(nz(voter.file$first), nz(voter.file$middle), nz(voter.file$surname))))
     full_mask <- (if (scope == "all") rep(TRUE, nrow(voter.file)) else unmatched_mask) & full_key != ""
@@ -791,7 +795,7 @@ predict_race_embedding <- function(
       if (is.null(model_dir)) model_dir <- ebisg_data_preflight(cfg)
       uniq_full <- unique(full_key[full_mask])
       message("eBISG: embedding ", length(uniq_full), " unique full names for ", sum(full_mask), " records.")
-      emb_full <- ebisg_embed_names(uniq_full, transformer = cfg$transformer)
+      emb_full <- ebisg_embed_names(uniq_full, transformer = cfg$transformer, st_kwargs = cfg$st_kwargs)
       p5_full  <- map_6class_to_5class(ebisg_predict_mlp(emb_full, fn_opt$mlp))
       p5_full  <- sweep(p5_full, 2, fn_opt$margin, "/")
       full_lookup <- as.data.frame(p5_full); rownames(full_lookup) <- uniq_full

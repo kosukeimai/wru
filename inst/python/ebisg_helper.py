@@ -82,7 +82,8 @@ class NameMLP(nn.Module):
 
 @lru_cache(maxsize=None)
 def get_embedding_model(model_name: str = "intfloat/multilingual-e5-large",
-                        cache_dir: str | None = None) -> SentenceTransformer:
+                        cache_dir: str | None = None,
+                        st_kwargs_json: str | None = None) -> SentenceTransformer:
     """Load a sentence-transformer model, caching across calls within the
     Python session.
 
@@ -98,13 +99,17 @@ def get_embedding_model(model_name: str = "intfloat/multilingual-e5-large",
     kwargs: dict[str, Any] = {"device": os.environ.get("WRU_EBISG_DEVICE", "cpu")}
     if cache_dir is not None:
         kwargs["cache_folder"] = cache_dir
+    if st_kwargs_json:
+        import json
+        kwargs.update(json.loads(st_kwargs_json))
     return SentenceTransformer(model_name, **kwargs)
 
 
 def embed_names(names: Sequence[str],
                 model_name: str = "intfloat/multilingual-e5-large",
                 cache_dir: str | None = None,
-                batch_size: int = 256) -> npt.NDArray[np.float32]:
+                batch_size: int = 256,
+                st_kwargs: dict[str, Any] | None = None) -> npt.NDArray[np.float32]:
     """Embed a list of name strings with a sentence-transformer model.
 
     Args:
@@ -116,7 +121,9 @@ def embed_names(names: Sequence[str],
     Returns:
         numpy array of shape (len(names), embedding_dim)
     """
-    model = get_embedding_model(model_name, cache_dir)
+    import json
+    key = json.dumps(st_kwargs, sort_keys=True) if st_kwargs else None
+    model = get_embedding_model(model_name, cache_dir, key)
     embeddings = model.encode(
         list(names),
         batch_size=batch_size,

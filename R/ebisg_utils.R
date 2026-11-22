@@ -55,6 +55,9 @@ ebisg_model_registry <- list(
 #'   of a built-in model (e.g., \code{"intfloat/multilingual-e5-large"}),
 #'   or a named list with elements \code{transformer}, \code{dim},
 #'   \code{surname_mlp}, and optionally \code{firstname_mlp},
+#'   \code{fullname_mlp} with \code{fullname_margin} and \code{fullname_scope}
+#'   (\code{"unmatched"} or \code{"all"}), \code{st_kwargs} (extra
+#'   \code{SentenceTransformer()} arguments),
 #'   \code{surname_margin}, and \code{firstname_margin} (the race mix,
 #'   in the order whi, bla, his, asi, oth, of the data each MLP was trained on;
 #'   defaults to the 2020 national race mix).
@@ -235,15 +238,18 @@ get_ebisg_module <- function() {
 #' @param transformer HuggingFace model ID (e.g.,
 #'   \code{"intfloat/multilingual-e5-large"}).
 #' @param cache_dir Optional cache directory for model weights.
+#' @param st_kwargs Optional named list of extra arguments for
+#'   \code{SentenceTransformer()} (e.g. \code{trust_remote_code = TRUE}).
 #' @return A matrix of dimensions (length(names), embedding_dim).
 #' @keywords internal
 ebisg_embed_names <- function(names, transformer = "intfloat/multilingual-e5-large",
-                              cache_dir = NULL) {
+                              cache_dir = NULL, st_kwargs = NULL) {
   mod <- get_ebisg_module()
   embeddings <- mod$embed_names(
     as.list(names),
     model_name = transformer,
-    cache_dir = cache_dir
+    cache_dir = cache_dir,
+    st_kwargs = st_kwargs
   )
   as.matrix(embeddings)
 }
