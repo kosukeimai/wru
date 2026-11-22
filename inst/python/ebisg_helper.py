@@ -93,7 +93,9 @@ def get_embedding_model(model_name: str = "intfloat/multilingual-e5-large",
     use downloads from HuggingFace Hub and subsequent sessions load from disk.
     """
     from sentence_transformers import SentenceTransformer
-    kwargs: dict[str, Any] = {"device": "cpu"}
+    import os
+    # CPU by default; set WRU_EBISG_DEVICE=cuda to embed on a GPU.
+    kwargs: dict[str, Any] = {"device": os.environ.get("WRU_EBISG_DEVICE", "cpu")}
     if cache_dir is not None:
         kwargs["cache_folder"] = cache_dir
     return SentenceTransformer(model_name, **kwargs)

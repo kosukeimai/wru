@@ -143,7 +143,7 @@ merge_names <- function(voter.file, namesToUse, name_source = "mixed", year = "2
 
       ## Remove All Punctuation and Try Merge Again
       if (nrow(df2) > 0) {
-        df2[, paste(nameType, "name.match", sep = "")] <- gsub("[^[:alnum:] ]", "", df2[, paste(nameType, "name.upper", sep = "")])
+        df2[, paste(nameType, "name.match", sep = "")] <- gsub("[^[:alnum:] ]", "", strip_accents(df2[, paste(nameType, "name.upper", sep = "")]))
 
         df2 <- merge(df2[, !grepl(paste("_", nameType, sep = ""), names(df2))], nameDict[[nameType]],
           all.x = TRUE,
@@ -208,11 +208,13 @@ merge_names <- function(voter.file, namesToUse, name_source = "mixed", year = "2
 
       ## Names with Hyphens or Spaces, e.g. Double-Barreled Names
       if (nrow(df2) > 0) {
-        df2$name2 <- df2$name1 <- NA
-        df2$name1[grep("-", df2[, paste(nameType, "name.upper", sep = "")])] <- sapply(strsplit(grep("-", df2[, paste(nameType, "name.upper", sep = "")], value = T), "-"), "[", 1)
-        df2$name2[grep("-", df2[, paste(nameType, "name.upper", sep = "")])] <- sapply(strsplit(grep("-", df2[, paste(nameType, "name.upper", sep = "")], value = T), "-"), "[", 2)
-        df2$name1[grep(" ", df2[, paste(nameType, "name.upper", sep = "")])] <- sapply(strsplit(grep(" ", df2[, paste(nameType, "name.upper", sep = "")], value = T), " "), "[", 1)
-        df2$name2[grep(" ", df2[, paste(nameType, "name.upper", sep = "")])] <- sapply(strsplit(grep(" ", df2[, paste(nameType, "name.upper", sep = "")], value = T), " "), "[", 2)
+        ## Split on hyphens and spaces. For surnames, drop particles (DE, VAN,
+        ## DEL, AL, ...) so that e.g. "DE MARCHENA" is looked up as MARCHENA
+        ## rather than as the surname "DE".
+        parts <- split_name_parts(df2[, paste(nameType, "name.upper", sep = "")],
+                                  drop.particles = (nameType == "last"))
+        df2$name1 <- parts$name1
+        df2$name2 <- parts$name2
 
         ## Use first half of name to merge in priors
         df2[, paste(nameType, "name.match", sep = "")] <- as.character(df2$name1)
@@ -359,4 +361,44 @@ wru_data_preflight <- function() {
             "\nUsing the copies already in ", dest, ".")
   }
   invisible(dest)
+}
+
+
+## Transliterate accented characters to ASCII (Census convention: entries are
+## uppercase ASCII without diacritics). Falls back to the input where iconv fails.
+strip_accents <- function(x) {
+  y <- iconv(x, from = "UTF-8", to = "ASCII//TRANSLIT")
+  y[is.na(y)] <- x[is.na(y)]
+  toupper(y)
+}
+
+## Census-convention form of a name: uppercase ASCII letters only (punctuation,
+## spaces and digits removed), as in the Census name tables.
+census_form <- function(x) {
+  y <- gsub("[^A-Z]", "", strip_accents(as.character(x)))
+  y[is.na(x)] <- NA
+  y
+}
+
+## Surname particles that are not surnames on their own.
+name_particles <- c("DE", "DEL", "DELA", "DELOS", "DELAS", "LA", "LAS", "LOS", "LE", "LES",
+                    "DA", "DI", "DO", "DOS", "DAS", "DU", "VAN", "VON", "DER", "DEN", "TER",
+                    "TEN", "ST", "STE", "SAN", "SANTA", "EL", "AL", "BIN", "BINT", "IBN",
+                    "ABU", "Y", "E")
+
+## First and second parts of a double-barreled name (hyphen- or space-separated),
+## NA where the name has a single part.
+split_name_parts <- function(x, drop.particles = FALSE) {
+  multi <- grepl("[- ]", x)
+  toks <- strsplit(gsub("[^A-Z0-9 -]", "", strip_accents(x)), "[- ]+")
+  toks <- lapply(toks, function(t) {
+    t <- t[t != ""]
+    if (drop.particles) t <- t[!(t %in% name_particles)]
+    t
+  })
+  name1 <- vapply(toks, function(t) if (length(t) >= 1) t[1] else NA_character_, "")
+  name2 <- vapply(toks, function(t) if (length(t) >= 2) t[2] else NA_character_, "")
+  name1[!multi] <- NA_character_
+  name2[!multi] <- NA_character_
+  list(name1 = name1, name2 = name2)
 }

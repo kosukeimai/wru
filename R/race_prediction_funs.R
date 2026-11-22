@@ -689,9 +689,13 @@ predict_race_embedding <- function(
       "Using ", cfg$transformer, " embeddings for these names."
     )
 
-    ## Embed the original surname text (not the cascade scratchpad) so each
-    ## row gets a name-specific prediction.
-    unmatched_surnames <- unique(original_surnames[embed_mask])
+    ## Embed a name-specific string for each row (not the cascade scratchpad).
+    ## By default this is the Census-convention form of the original surname
+    ## (uppercase ASCII letters, no punctuation or spaces), matching the strings
+    ## the Census-trained MLP saw in training. Set
+    ## options(wru.ebisg_embed_census_form = FALSE) to embed the raw string.
+    embed_key <- embed_string(original_surnames)
+    unmatched_surnames <- unique(embed_key[embed_mask])
 
     message("Embedding ", length(unmatched_surnames), " unique unmatched surnames...")
     embeddings <- ebisg_embed_names(unmatched_surnames, transformer = cfg$transformer)
@@ -712,7 +716,7 @@ predict_race_embedding <- function(
     for (k in seq_along(eth)) {
       col_name <- paste0("c_", eth[k], "_last")
       voter.file[[col_name]][embed_mask] <-
-        sn_lookup[original_surnames[embed_mask], paste0("c_", eth[k])]
+        sn_lookup[embed_key[embed_mask], paste0("c_", eth[k])]
     }
   } else {
     message("eBISG: All surnames matched Census list.")
@@ -746,7 +750,8 @@ predict_race_embedding <- function(
         "Using ", cfg$transformer, " embeddings."
       )
 
-      unmatched_firstnames <- unique(original_firstnames[embed_first_mask])
+      embed_key_first <- embed_string(original_firstnames)
+      unmatched_firstnames <- unique(embed_key_first[embed_first_mask])
 
       embeddings_fn <- ebisg_embed_names(unmatched_firstnames, transformer = cfg$transformer)
       fn_mlp_path   <- if (is.null(cfg$tag)) cfg$firstname_mlp else file.path(model_dir, cfg$firstname_mlp)
@@ -760,7 +765,43 @@ predict_race_embedding <- function(
       for (k in seq_along(eth)) {
         col_name <- paste0("c_", eth[k], "_first")
         voter.file[[col_name]][embed_first_mask] <-
-          fn_lookup[original_firstnames[embed_first_mask], paste0("c_", eth[k])]
+          fn_lookup[embed_key_first[embed_first_mask], paste0("c_", eth[k])]
+      }
+    }
+  }
+
+  ## Optional full-name model (experimental). options(wru.ebisg_fullname =
+  ## list(mlp = <path to .pt>, margin = <5-vector: race mix of the model's
+  ## training data>, scope = "unmatched" or "all")). The model maps the
+  ## embedding of "FIRST MIDDLE LAST" to Pr(Race | full name). For rows in
+  ## scope (surname unmatched after cleaning, or all rows), the surname factor
+  ## is replaced by Pr(Race | full name) / margin and the first/middle factors
+  ## are set to 1, so the full name enters the formula once.
+  fn_opt <- getOption("wru.ebisg_fullname", NULL)
+  if (!is.null(fn_opt)) {
+    if (!all(c("first", "middle") %in% names(voter.file))) {
+      stop("The full-name model needs columns named 'first' and 'middle'.")
+    }
+    scope <- if (is.null(fn_opt$scope)) "unmatched" else fn_opt$scope
+    nz <- function(x) { x <- toupper(as.character(x)); x[is.na(x)] <- ""; x }
+    full_key <- gsub("[[:space:]]+", " ", trimws(paste(nz(voter.file$first), nz(voter.file$middle), nz(voter.file$surname))))
+    full_mask <- (if (scope == "all") rep(TRUE, nrow(voter.file)) else unmatched_mask) & full_key != ""
+    if (any(full_mask)) {
+      ensure_ebisg_python()
+      if (is.null(model_dir)) model_dir <- ebisg_data_preflight(cfg)
+      uniq_full <- unique(full_key[full_mask])
+      message("eBISG: embedding ", length(uniq_full), " unique full names for ", sum(full_mask), " records.")
+      emb_full <- ebisg_embed_names(uniq_full, transformer = cfg$transformer)
+      p5_full  <- map_6class_to_5class(ebisg_predict_mlp(emb_full, fn_opt$mlp))
+      p5_full  <- sweep(p5_full, 2, fn_opt$margin, "/")
+      full_lookup <- as.data.frame(p5_full); rownames(full_lookup) <- uniq_full
+      for (k in seq_along(eth)) {
+        voter.file[[paste0("c_", eth[k], "_last")]][full_mask] <-
+          full_lookup[full_key[full_mask], paste0("c_", eth[k])]
+        for (nt in c("first", "middle")) {
+          cn <- paste0("c_", eth[k], "_", nt)
+          if (cn %in% names(voter.file)) voter.file[[cn]][full_mask] <- 1
+        }
       }
     }
   }
@@ -787,4 +828,15 @@ predict_race_embedding <- function(
   colnames(preds) <- paste("pred", eth, sep = ".")
 
   return(data.frame(cbind(voter.file[c(vars.orig)], preds)))
+}
+
+
+## String handed to the embedding model for a name: Census-convention form by
+## default (see census_form), the uppercased original otherwise. Falls back to
+## the original where the Census form is empty.
+embed_string <- function(x) {
+  x <- toupper(as.character(x))
+  if (!isTRUE(getOption("wru.ebisg_embed_census_form", TRUE))) return(x)
+  y <- census_form(x)
+  ifelse(is.na(y) | y == "", x, y)
 }
