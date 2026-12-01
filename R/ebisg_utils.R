@@ -58,6 +58,8 @@ ebisg_model_registry <- list(
 #'   \code{fullname_mlp} with \code{fullname_margin} and \code{fullname_scope}
 #'   (\code{"unmatched"} or \code{"all"}), \code{st_kwargs} (extra
 #'   \code{SentenceTransformer()} arguments),
+#'   \code{surname_ref}, \code{firstname_ref}, \code{fullname_ref} (reference files for
+#'   \code{ebisg_name_similarity()}),
 #'   \code{surname_margin}, and \code{firstname_margin} (the race mix,
 #'   in the order whi, bla, his, asi, oth, of the data each MLP was trained on;
 #'   defaults to the 2020 national race mix).

@@ -194,3 +194,45 @@ def predict_mlp(embeddings: npt.ArrayLike, model: NameMLP,
             p = torch.softmax(model(xb), dim=1).numpy()
             probs.append(p)
     return np.vstack(probs)
+
+
+def name_similarity(names: Sequence[str],
+                    ref_path: str,
+                    model_name: str = "intfloat/multilingual-e5-large",
+                    cache_dir: str | None = None,
+                    st_kwargs: dict[str, Any] | None = None,
+                    chunk_size: int = 20000,
+                    batch_size: int = 256) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """How far names are from the names an eBISG model was trained on.
+
+    For each name: the mean cosine similarity of its embedding to the k nearest
+    reference points (spherical k-means centres of the training names, stored
+    in `ref_path` with the quantiles of the same quantity over held-out
+    training names), and its percentile among those held-out names. Names are
+    embedded and compared in chunks, so memory does not grow with the number
+    of names.
+
+    Returns:
+        (similarity, percentile), each of length len(names).
+    """
+    import json
+    ref = np.load(ref_path)
+    k = int(ref["k"])
+    quant = np.asarray(ref["quantiles"], dtype=np.float64)
+    key = json.dumps(st_kwargs, sort_keys=True) if st_kwargs else None
+    model = get_embedding_model(model_name, cache_dir, key)
+    dev = model.device
+    C = torch.as_tensor(np.asarray(ref["ref"], dtype=np.float32), device=dev)
+    names = list(names)
+    sim = np.empty(len(names), dtype=np.float64)
+    for a in range(0, len(names), chunk_size):
+        e = model.encode(names[a:a + chunk_size], batch_size=batch_size,
+                         show_progress_bar=False, normalize_embeddings=True,
+                         convert_to_tensor=True).float()
+        s = torch.topk(e @ C.T, min(k, C.shape[0]), dim=1).values.mean(1)
+        sim[a:a + chunk_size] = s.cpu().numpy()
+    del C
+    # percentile among held-out training names (0-100), interpolated between
+    # the stored quantiles; names beyond the extremes get 0 or 100
+    pct = np.interp(sim, quant, np.linspace(0, 100, len(quant)), left=0.0, right=100.0)
+    return sim, pct

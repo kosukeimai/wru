@@ -7,7 +7,8 @@
 ebisg_embed_names(
   names,
   transformer = "intfloat/multilingual-e5-large",
-  cache_dir = NULL
+  cache_dir = NULL,
+  st_kwargs = NULL
 )
 }
 \arguments{
@@ -17,6 +18,9 @@ ebisg_embed_names(
 \code{"intfloat/multilingual-e5-large"}).}
 
 \item{cache_dir}{Optional cache directory for model weights.}
+
+\item{st_kwargs}{Optional named list of extra arguments for
+\code{SentenceTransformer()} (e.g. \code{trust_remote_code = TRUE}).}
 }
 \value{
 A matrix of dimensions (length(names), embedding_dim).

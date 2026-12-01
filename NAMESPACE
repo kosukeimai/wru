@@ -3,6 +3,7 @@
 S3method(print,lbisg)
 export(as_fips_code)
 export(as_state_abbreviation)
+export(ebisg_name_similarity)
 export(format_legacy_data)
 export(get_census_data)
 export(lbisg)

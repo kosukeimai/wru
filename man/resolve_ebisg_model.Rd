@@ -11,6 +11,11 @@ resolve_ebisg_model(ebisg.model)
 of a built-in model (e.g., \code{"intfloat/multilingual-e5-large"}),
 or a named list with elements \code{transformer}, \code{dim},
 \code{surname_mlp}, and optionally \code{firstname_mlp},
+\code{fullname_mlp} with \code{fullname_margin} and \code{fullname_scope}
+(\code{"unmatched"} or \code{"all"}), \code{st_kwargs} (extra
+\code{SentenceTransformer()} arguments),
+\code{surname_ref}, \code{firstname_ref}, \code{fullname_ref} (reference files for
+\code{ebisg_name_similarity()}),
 \code{surname_margin}, and \code{firstname_margin} (the race mix,
 in the order whi, bla, his, asi, oth, of the data each MLP was trained on;
 defaults to the 2020 national race mix).}
