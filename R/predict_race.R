@@ -86,6 +86,17 @@
 #'  imputed (or, for \code{model = "eBISG"}, supplied by the embedding model)
 #'  still reads as unmatched.
 #' @param impute.missing Logical, defaults to TRUE. Should missing be imputed?
+#' @param unmatched.fill Character, how a name that is not in the name
+#'  dictionary enters the formula when \code{impute.missing = TRUE}.
+#'  \code{"mean"} (default) uses the column mean of Pr(name | race) over the
+#'  names in ar{voter.file}, as in earlier versions of wru. \code{"flat"}
+#'  uses the same Pr(name | race) for every race, so an unmatched name carries
+#'  no information and the prediction rests on the geography (and any matched
+#'  name components). Applies to \code{model = "BISG"}, \code{"fBISG"} and
+#'  \code{"eBISG"}; under eBISG, unmatched surnames and first names are
+#'  predicted by the embedding model, so the fill only reaches name components
+#'  without one (e.g., middle names). Can also be set with
+#'  \code{options(wru.unmatched_fill = "flat")}.
 #' @param skip_bad_geos Logical. Option to have the function skip any geolocations that are not present 
 #' in the census data, returning a partial data set. Default is set to \code{FALSE}, in which case it
 #' will break and provide error message with a list of offending geolocations.
@@ -193,6 +204,7 @@ predict_race <- function(
     retry = 3,
     return.unmatched = FALSE,
     impute.missing = TRUE,
+    unmatched.fill = getOption("wru.unmatched_fill", "mean"),
     skip_bad_geos = FALSE,
     use.counties = FALSE,
     model = "BISG",
@@ -205,6 +217,12 @@ predict_race <- function(
 ) {
 
   message("Predicting race for ", year)
+
+  ## unmatched.fill is read by merge_names() and the fBISG sampler through the
+  ## wru.unmatched_fill option; set it for this call only.
+  unmatched.fill <- match.arg(unmatched.fill, c("mean", "flat"))
+  old_fill <- options(wru.unmatched_fill = unmatched.fill)
+  on.exit(options(old_fill), add = TRUE)
 
   ## `party` is not consumed by any of the current models. Warn rather than
   ## accept it silently, so a caller expecting party-conditioned priors is not

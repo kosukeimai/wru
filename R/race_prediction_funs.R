@@ -389,7 +389,7 @@ predict_race_me <- function(
       w_names <- split(w_names, voter.file$state_cluster)
       pi_ <- as.matrix(ntab[which(kw_in_vf), -1, drop = FALSE])
       #pi_ <- apply(M_, 2, function(x) x / sum(x, na.rm = TRUE))
-      if (impute.missing && nrow(pi_) > 0) {
+      if (impute.missing && nrow(pi_) > 0 && getOption("wru.unmatched_fill", "mean") != "flat") {
         pi_miss <- colMeans(pi_, na.rm = TRUE)
       } else {
         pi_miss <- rep(1, n_race)
