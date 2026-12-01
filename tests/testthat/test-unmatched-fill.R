@@ -1,6 +1,6 @@
 ## predict_race(unmatched.fill = ): "mean" (default) fills an unmatched name with
-## the column mean of the matched names; "flat" gives it the same value for every
-## race, so its prediction equals that of a name whose dictionary row is flat.
+## the column mean of the matched names; "uniform" gives it the same value for every
+## race, so its prediction equals that of a name whose dictionary row is uniform.
 
 fixture_last <- data.frame(
   last_name  = c("SMITH", "EVEN"),
@@ -25,27 +25,28 @@ run_fill <- function(fill, model = "BISG") {
 }
 pc <- paste0("pred.", c("whi", "bla", "his", "asi", "oth"))
 
-test_that("flat fill: an unmatched name is predicted like a flat dictionary row", {
-  out <- run_fill("flat")
+test_that("uniform fill: an unmatched name is predicted like a uniform dictionary row", {
+  out <- run_fill("uniform")
   expect_equal(unlist(out[3, pc]), unlist(out[2, pc]), tolerance = 1e-10)
 })
 
-test_that("default is the column mean and differs from flat", {
-  d <- run_fill(NULL); m <- run_fill("mean"); f <- run_fill("flat")
+test_that("default is the column mean and differs from uniform", {
+  d <- run_fill(NULL); m <- run_fill("mean"); u <- run_fill("uniform")
   expect_equal(d[, pc], m[, pc])
-  expect_false(isTRUE(all.equal(unlist(m[3, pc]), unlist(f[3, pc]))))
-  expect_equal(unlist(m[1:2, pc]), unlist(f[1:2, pc]))  # matched names unaffected
+  expect_false(isTRUE(all.equal(unlist(m[3, pc]), unlist(u[3, pc]))))
+  expect_equal(unlist(m[1:2, pc]), unlist(u[1:2, pc]))  # matched names unaffected
 })
 
 test_that("the option is restored after the call and invalid values fail", {
   old <- getOption("wru.unmatched_fill")
-  run_fill("flat")
+  run_fill("uniform")
   expect_identical(getOption("wru.unmatched_fill"), old)
   expect_error(run_fill("zero"))
+  expect_equal(run_fill("flat")[, pc], run_fill("uniform")[, pc])  # earlier name, kept as an alias
 })
 
-test_that("fBISG runs with the flat fill", {
-  out <- run_fill("flat", model = "fBISG")
+test_that("fBISG runs with the uniform fill", {
+  out <- run_fill("uniform", model = "fBISG")
   expect_equal(nrow(out), 3)
   expect_true(all(abs(rowSums(out[, pc]) - 1) < 1e-8))
 })

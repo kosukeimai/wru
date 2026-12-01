@@ -89,14 +89,14 @@
 #' @param unmatched.fill Character, how a name that is not in the name
 #'  dictionary enters the formula when \code{impute.missing = TRUE}.
 #'  \code{"mean"} (default) uses the column mean of Pr(name | race) over the
-#'  names in ar{voter.file}, as in earlier versions of wru. \code{"flat"}
+#'  names in \var{voter.file}, as in earlier versions of wru. \code{"uniform"}
 #'  uses the same Pr(name | race) for every race, so an unmatched name carries
 #'  no information and the prediction rests on the geography (and any matched
 #'  name components). Applies to \code{model = "BISG"}, \code{"fBISG"} and
 #'  \code{"eBISG"}; under eBISG, unmatched surnames and first names are
 #'  predicted by the embedding model, so the fill only reaches name components
 #'  without one (e.g., middle names). Can also be set with
-#'  \code{options(wru.unmatched_fill = "flat")}.
+#'  \code{options(wru.unmatched_fill = "uniform")}.
 #' @param skip_bad_geos Logical. Option to have the function skip any geolocations that are not present 
 #' in the census data, returning a partial data set. Default is set to \code{FALSE}, in which case it
 #' will break and provide error message with a list of offending geolocations.
@@ -220,7 +220,8 @@ predict_race <- function(
 
   ## unmatched.fill is read by merge_names() and the fBISG sampler through the
   ## wru.unmatched_fill option; set it for this call only.
-  unmatched.fill <- match.arg(unmatched.fill, c("mean", "flat"))
+  unmatched.fill <- match.arg(unmatched.fill, c("mean", "uniform", "flat"))
+  if (unmatched.fill == "flat") unmatched.fill <- "uniform"  # earlier name, kept as an alias
   old_fill <- options(wru.unmatched_fill = unmatched.fill)
   on.exit(options(old_fill), add = TRUE)
 

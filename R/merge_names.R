@@ -299,12 +299,12 @@ merge_names <- function(voter.file, namesToUse, name_source = "mixed", year = "2
   ## When FALSE, leave them as NA so callers can identify unmatched names (#162).
   if (impute.missing) {
     impute.vec <- colMeans(df[, grep("^c_", names(df), value = TRUE)], na.rm = TRUE)
-    ## predict_race(unmatched.fill = "flat") / options(wru.unmatched_fill = "flat"): a flat
+    ## predict_race(unmatched.fill = "uniform") / options(wru.unmatched_fill = "uniform"): a uniform
     ## Pr(name | race) for an unmatched name, so its posterior is the geography's
     ## race mix alone (times any matched name components). The default "mean"
     ## keeps wru's sample column mean.
-    fill <- match.arg(getOption("wru.unmatched_fill", "mean"), c("mean", "flat"))
-    if (fill == "flat") impute.vec[] <- 1
+    fill <- match.arg(getOption("wru.unmatched_fill", "mean"), c("mean", "uniform", "flat"))  # "flat" = earlier name
+    if (fill %in% c("uniform", "flat")) impute.vec[] <- 1
     for (i in grep("^c_", names(df), value = TRUE)) {
       df[, i] <- dplyr::coalesce(df[, i], impute.vec[i])
     }
