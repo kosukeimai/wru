@@ -7,7 +7,8 @@
 ebisg_name_similarity(
   names,
   type = c("surname", "first", "full"),
-  ebisg.model = "intfloat/multilingual-e5-large"
+  ebisg.model = "intfloat/multilingual-e5-large",
+  reference = c("training", "census")
 )
 }
 \arguments{
@@ -23,11 +24,20 @@ or \code{"full"}.}
 name or a custom list. A custom list supplies the reference files as
 \code{surname_ref}, \code{firstname_ref}, and \code{fullname_ref} (paths
 to \code{.npz} files).}
+
+\item{reference}{For \code{type = "full"} only: \code{"training"} (centres
+of the full-name model's training names) or \code{"census"} (the less
+familiar of the surname and the first name, against the Census tables;
+\code{names} must then be a data frame with \code{first} and
+\code{surname}). Ignored for the other types.}
 }
 \value{
 A data frame with one row per input name: \code{name} (as given),
 \code{embedded} (the string that was embedded), \code{similarity}, and
-\code{percentile} (0 to 100). Missing or empty names get \code{NA}.
+\code{percentile} (0 to 100). Missing or empty names get \code{NA}. With
+\code{reference = "census"}, \code{similarity} and \code{percentile} are
+those of the less familiar part, and the columns
+\code{surname_percentile} and \code{first_percentile} give both parts.
 }
 \description{
 The embedding models in eBISG predict race for names they have never seen,
@@ -47,11 +57,21 @@ names it was trained on; full-name centres that average fewer than 25
 training names are not shipped). The percentile places the similarity among
 held-out training names: a percentile of 5 means that only 5\\% of names like
 those the model was trained on are less familiar to it.
+
+For full names there are two references. \code{reference = "training"}
+(the default) uses the centres of the voter-file names the full-name model
+was trained on. \code{reference = "census"} uses only the public 2020 Census
+tables: it computes the surname percentile and the first-name percentile and
+reports the lower of the two, that is, the less familiar part of the name.
+The Census version needs no full-name reference file and works with any
+eBISG model that has surname and first-name references, but it separates
+familiar from unfamiliar full names less sharply.
 }
 \examples{
 \dontrun{
 ebisg_name_similarity(c("GARCIA", "NGUYEN", "XYZQWV"), type = "surname")
 vf <- data.frame(first = "MARIA", middle = "JOSE", surname = "DOS SANTOS")
 ebisg_name_similarity(vf, type = "full", ebisg.model = my_fullname_model)
+ebisg_name_similarity(vf, type = "full", reference = "census")
 }
 }

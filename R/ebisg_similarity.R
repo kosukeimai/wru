@@ -17,6 +17,15 @@
 #' held-out training names: a percentile of 5 means that only 5\% of names like
 #' those the model was trained on are less familiar to it.
 #'
+#' For full names there are two references. \code{reference = "training"}
+#' (the default) uses the centres of the voter-file names the full-name model
+#' was trained on. \code{reference = "census"} uses only the public 2020 Census
+#' tables: it computes the surname percentile and the first-name percentile and
+#' reports the lower of the two, that is, the less familiar part of the name.
+#' The Census version needs no full-name reference file and works with any
+#' eBISG model that has surname and first-name references, but it separates
+#' familiar from unfamiliar full names less sharply.
+#'
 #' @param names For \code{type = "surname"} or \code{"first"}, a character
 #'   vector of names. For \code{type = "full"}, either a character vector of
 #'   full names or a data frame with columns \code{first}, \code{middle}
@@ -27,24 +36,53 @@
 #'   name or a custom list. A custom list supplies the reference files as
 #'   \code{surname_ref}, \code{firstname_ref}, and \code{fullname_ref} (paths
 #'   to \code{.npz} files).
+#' @param reference For \code{type = "full"} only: \code{"training"} (centres
+#'   of the full-name model's training names) or \code{"census"} (the less
+#'   familiar of the surname and the first name, against the Census tables;
+#'   \code{names} must then be a data frame with \code{first} and
+#'   \code{surname}). Ignored for the other types.
 #' @return A data frame with one row per input name: \code{name} (as given),
 #'   \code{embedded} (the string that was embedded), \code{similarity}, and
-#'   \code{percentile} (0 to 100). Missing or empty names get \code{NA}.
+#'   \code{percentile} (0 to 100). Missing or empty names get \code{NA}. With
+#'   \code{reference = "census"}, \code{similarity} and \code{percentile} are
+#'   those of the less familiar part, and the columns
+#'   \code{surname_percentile} and \code{first_percentile} give both parts.
 #' @examples
 #' \dontrun{
 #' ebisg_name_similarity(c("GARCIA", "NGUYEN", "XYZQWV"), type = "surname")
 #' vf <- data.frame(first = "MARIA", middle = "JOSE", surname = "DOS SANTOS")
 #' ebisg_name_similarity(vf, type = "full", ebisg.model = my_fullname_model)
+#' ebisg_name_similarity(vf, type = "full", reference = "census")
 #' }
 #' @export
 ebisg_name_similarity <- function(names, type = c("surname", "first", "full"),
-                                  ebisg.model = "intfloat/multilingual-e5-large") {
+                                  ebisg.model = "intfloat/multilingual-e5-large",
+                                  reference = c("training", "census")) {
   type <- match.arg(type)
+  reference <- match.arg(reference)
+  if (type == "full" && reference == "census") {
+    if (!is.data.frame(names) || !all(c("first", "surname") %in% names(names))) {
+      stop("reference = 'census' needs a data frame with columns 'first' and 'surname'.")
+    }
+    mid <- if ("middle" %in% names(names)) names$middle else rep("", nrow(names))
+    nz <- function(x) { x <- toupper(as.character(x)); x[is.na(x)] <- ""; x }
+    key <- gsub("[[:space:]]+", " ", trimws(paste(nz(names$first), nz(mid), nz(names$surname))))
+    s <- ebisg_name_similarity(names$surname, type = "surname", ebisg.model = ebisg.model)
+    f <- ebisg_name_similarity(names$first, type = "first", ebisg.model = ebisg.model)
+    ## the less familiar part; a name with one part missing is scored on the other
+    use_f <- !is.na(f$percentile) & (is.na(s$percentile) | f$percentile < s$percentile)
+    return(data.frame(name = key, embedded = key,
+                      similarity = ifelse(use_f, f$similarity, s$similarity),
+                      percentile = ifelse(use_f, f$percentile, s$percentile),
+                      surname_percentile = s$percentile, first_percentile = f$percentile,
+                      stringsAsFactors = FALSE))
+  }
   cfg <- resolve_ebisg_model(ebisg.model)
   slot <- c(surname = "surname_ref", first = "firstname_ref", full = "fullname_ref")[[type]]
   ref <- cfg[[slot]]
   if (is.null(ref)) {
-    stop("This eBISG model has no reference file for ", type, " names (", slot, ").")
+    stop("This eBISG model has no reference file for ", type, " names (", slot, ").",
+         if (type == "full") " Use reference = 'census' for the version based on the Census tables.")
   }
   if (!is.null(cfg$tag)) ref <- file.path(ebisg_ref_preflight(cfg, ref), ref)
   if (!file.exists(ref)) stop("Reference file not found: ", ref)
