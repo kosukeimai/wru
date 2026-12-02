@@ -378,8 +378,8 @@ def fit_list_model(emb: npt.ArrayLike, onmat: npt.ArrayLike,
 def logodds(F: npt.ArrayLike) -> Array:
     """Log-odds of the list scores, after clipping the scores to
     [EPS_Z, 1 - EPS_Z]."""
-    F = np.clip(np.asarray(F, float), EPS_Z, 1 - EPS_Z)
-    return np.log(F) - np.log(1 - F)
+    Fc = np.clip(np.asarray(F, float), EPS_Z, 1 - EPS_Z)
+    return np.log(Fc) - np.log(1 - Fc)
 
 
 def kmeans_occupied(Z: Array, rows: npt.ArrayLike, K: int,
