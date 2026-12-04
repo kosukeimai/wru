@@ -21,7 +21,9 @@ lbisg_control(
   shrink = 0,
   shrink.grid = NULL,
   embedding.model = "intfloat/multilingual-e5-large",
-  save.models = NULL
+  save.models = NULL,
+  keep.scores = FALSE,
+  cluster.method = c("minibatch", "faiss", "emeans")
 )
 }
 \arguments{
@@ -98,6 +100,21 @@ the run, the list models of each name field are fit to all the distinct
 names and saved together in this file, which can be passed to
 \code{\link{lbisg}} as \code{pretrained} in later runs. The directory is
 created if it does not exist.}
+
+\item{keep.scores}{Keep the cross-fitted list scores of each name field in
+the fit (\code{fit$fields$surname$scores}, one row per person).}
+
+\item{cluster.method}{Implementation of \eqn{k}-means for the clusters of
+list scores. \code{"minibatch"} (the default) uses scikit-learn's
+mini-batch \eqn{k}-means on the CPU. \code{"faiss"} uses exact
+\eqn{k}-means in faiss, weighted by the number of people with each vector
+of scores, on the GPU when one is available. \code{"emeans"} uses
+e-means, a mini-batch \eqn{k}-means with averaged cluster counts and
+sums and revival of little-used centres, which is much faster on a GPU
+and better separates clusters of rare names; it requires the e-means code
+of faiss (\code{contrib/e_means}), which is not in the released faiss
+packages: set the environment variable \code{WRU_EMEANS_PATH} to the
+\code{contrib} directory of a faiss source checkout.}
 }
 \value{
 A named list.

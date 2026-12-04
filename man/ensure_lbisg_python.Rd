@@ -4,7 +4,7 @@
 \alias{ensure_lbisg_python}
 \title{Check that Python dependencies for lBISG are available}
 \usage{
-ensure_lbisg_python()
+ensure_lbisg_python(cluster.method = "minibatch")
 }
 \description{
 Check that Python dependencies for lBISG are available

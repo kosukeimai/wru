@@ -382,8 +382,84 @@ def logodds(F: npt.ArrayLike) -> Array:
     return np.log(F) - np.log(1 - F)
 
 
+CLUSTER_METHODS = ("minibatch", "faiss", "emeans")
+
+
+def _emeans_class() -> Any:
+    """The e-means class (faiss contrib/e_means, Torch implementation).
+
+    e-means is not part of the released faiss packages. It is imported from
+    faiss.contrib.e_means when the installed faiss includes it, and otherwise
+    from the directory in the environment variable WRU_EMEANS_PATH (the
+    `contrib` directory of a faiss source checkout).
+    """
+    import os
+    import sys
+    try:
+        from faiss.contrib.e_means.e_means_torch import Emeans
+        return Emeans
+    except ImportError:
+        pass
+    path = os.environ.get("WRU_EMEANS_PATH")
+    if path:
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        try:
+            from e_means.e_means_torch import Emeans
+            return Emeans
+        except ImportError as err:
+            raise ImportError(
+                f"cluster_method='emeans': could not import e_means from "
+                f"WRU_EMEANS_PATH={path}: {err}") from err
+    raise ImportError(
+        "cluster_method='emeans' requires faiss contrib/e_means, which is not "
+        "in the released faiss packages. Clone the faiss repository and set "
+        "WRU_EMEANS_PATH to its `contrib` directory, or use "
+        "cluster_method='faiss' or 'minibatch'.")
+
+
+def _fit_centres(Z: Array, rows: IntArray, K: int, seed: int,
+                 method: str) -> Array:
+    """K centres fit on the observations Z[rows] (one row per person)."""
+    if method == "minibatch":
+        km = MiniBatchKMeans(K, random_state=seed, n_init=3,
+                             compute_labels=False).fit(Z[rows])
+        return km.cluster_centers_
+    if method == "faiss":
+        # Exact Lloyd iterations on the distinct score vectors, weighted by
+        # their number of people, started from K vectors drawn in proportion
+        # to these weights (faiss's own start draws them uniformly).
+        import faiss
+        u, cnt = np.unique(Z[rows], axis=0, return_counts=True)
+        if K >= len(u):
+            return u.astype(float)
+        x = np.ascontiguousarray(u, dtype=np.float32)
+        wt = cnt.astype(np.float32)
+        init = x[np.random.default_rng(seed).choice(
+            len(x), K, replace=False, p=wt / wt.sum())]
+        km = faiss.Kmeans(x.shape[1], K, niter=100, nredo=1, seed=seed,
+                          gpu=faiss.get_num_gpus() > 0,
+                          max_points_per_centroid=10**9,
+                          min_points_per_centroid=1, verbose=False)
+        km.train(x, weights=wt, init_centroids=init)
+        return km.centroids.astype(float)
+    if method == "emeans":
+        # e-means with its default settings, on one row per person, so that
+        # each distinct score vector is weighted by its number of people.
+        Emeans = _emeans_class()
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        x = torch.from_numpy(
+            np.ascontiguousarray(Z[rows], dtype=np.float32)).to(dev)
+        em = Emeans(x.shape[1], K, seed=seed)
+        C, _ = em.train(x)
+        C = C if isinstance(C, torch.Tensor) else torch.as_tensor(C)
+        return C.detach().double().cpu().numpy()
+    raise ValueError(f"cluster_method must be one of {CLUSTER_METHODS}")
+
+
 def kmeans_occupied(Z: Array, rows: npt.ArrayLike, K: int,
-                    seed: int = 0) -> tuple[IntArray, int]:
+                    seed: int = 0, method: str = "minibatch",
+                    ) -> tuple[IntArray, int]:
     """K-means on the log-odds list scores.
 
     The centres are fit on the observations `rows`, and each observation is
@@ -398,6 +474,13 @@ def kmeans_occupied(Z: Array, rows: npt.ArrayLike, K: int,
         rows: indices of the observations used to fit the centres.
         K: number of centres.
         seed: random seed.
+        method: "minibatch" (scikit-learn MiniBatchKMeans, the default),
+            "faiss" (exact k-means in faiss, weighted by the number of people
+            with each score vector, on the GPU when one is available) or
+            "emeans" (e-means, arXiv:2611.09501, a mini-batch k-means with
+            exponentially averaged cluster counts and sums and revival of
+            low-value centres; requires faiss contrib/e_means, see
+            _emeans_class(), and is fast on a GPU).
 
     Returns:
         (labels, K_used): the (N,) cluster of each observation and the
@@ -406,9 +489,9 @@ def kmeans_occupied(Z: Array, rows: npt.ArrayLike, K: int,
     rows = np.asarray(rows, np.int64)
     uniq, inv = np.unique(Z, axis=0, return_inverse=True)
     inv = np.asarray(inv).ravel()
-    km = MiniBatchKMeans(K, random_state=seed, n_init=3,
-                         compute_labels=False).fit(Z[rows])
-    centers = km.cluster_centers_
+    if method not in CLUSTER_METHODS:
+        raise ValueError(f"cluster_method must be one of {CLUSTER_METHODS}")
+    centers = _fit_centres(Z, rows, K, seed, method)
     labels_u = pairwise_distances_argmin(uniq, centers)
     while True:
         kept = np.unique(labels_u[inv[rows]])
@@ -493,7 +576,8 @@ def split_units(n_geo: int, frac: float = 0.2, seed: int = 0) -> IntArray:
 
 def fold_term(Z: Array, geo: IntArray, M: Array, w: Array, n_geo: int,
               K: int, j: int, fold: IntArray,
-              seed: int = 0) -> tuple[float, int]:
+              seed: int = 0,
+              cluster_method: str = "minibatch") -> tuple[float, int]:
     """Sum of the log ratios in Q(K) over the units with fold == j.
 
     The clusters and P(B = b | R = r) are fit on the units with fold != j.
@@ -501,7 +585,7 @@ def fold_term(Z: Array, geo: IntArray, M: Array, w: Array, n_geo: int,
     obs_fold = fold[geo]
     train = np.flatnonzero(obs_fold != j)
     test = np.flatnonzero(obs_fold == j)
-    bins, K_used = kmeans_occupied(Z, train, K, seed)
+    bins, K_used = kmeans_occupied(Z, train, K, seed, cluster_method)
     C = sparse.coo_matrix(
         (np.ones(len(train)), (geo[train], bins[train])),
         shape=(n_geo, K_used)).tocsr()
@@ -516,7 +600,8 @@ def select_K(F: npt.ArrayLike, geo: npt.ArrayLike, prior: npt.ArrayLike,
              grid: Sequence[int] | None = None, J: int = 5, seed: int = 0,
              extend: bool = True, verbose: bool = True,
              method: str = "split", val_frac: float = 0.2,
-             split_seed: int = 0) -> tuple[int, list[tuple[int, float]]]:
+             split_seed: int = 0, cluster_method: str = "minibatch",
+             ) -> tuple[int, list[tuple[int, float]]]:
     """Determine the number of clusters K by maximizing the criterion Q(K).
 
     Q(K) is the mean of log P(B | G) - log P(B) over held-out observations,
@@ -543,6 +628,7 @@ def select_K(F: npt.ArrayLike, geo: npt.ArrayLike, prior: npt.ArrayLike,
         val_frac: probability that a unit is in the validation set
             (method="split" only).
         split_seed: seed of the split (method="split" only).
+        cluster_method: see kmeans_occupied() (method).
 
     Returns:
         (K_star, curve): the selected K and a sorted list of (K, Q(K)).
@@ -579,7 +665,8 @@ def select_K(F: npt.ArrayLike, geo: npt.ArrayLike, prior: npt.ArrayLike,
         for K in candidates:
             if K in done:
                 continue
-            terms = [fold_term(Z, geo, M, w, n_geo, K, j, fold, seed)
+            terms = [fold_term(Z, geo, M, w, n_geo, K, j, fold, seed,
+                               cluster_method)
                      for j in held]
             curve.append((int(K), sum(t[0] for t in terms) / n_held))
             done.add(K)
@@ -604,7 +691,8 @@ def select_shrink(F: npt.ArrayLike, geo: npt.ArrayLike,
                   grid: Sequence[float] | None = None, J: int = 5,
                   seed: int = 0, verbose: bool = True,
                   method: str = "split", val_frac: float = 0.2,
-                  split_seed: int = 0) -> tuple[float, list[tuple[float, float]]]:
+                  split_seed: int = 0, cluster_method: str = "minibatch",
+                  ) -> tuple[float, list[tuple[float, float]]]:
     """Choose the shrinkage weight of shrink_pi() by the held-out Q.
 
     The held-out units are those of select_K() with the same method,
@@ -635,7 +723,7 @@ def select_shrink(F: npt.ArrayLike, geo: npt.ArrayLike,
         train = np.flatnonzero(fold[geo] != j)
         test = np.flatnonzero(fold[geo] == j)
         n_held += len(test)
-        bins, K_used = kmeans_occupied(Z, train, K, seed)
+        bins, K_used = kmeans_occupied(Z, train, K, seed, cluster_method)
         C = sparse.coo_matrix(
             (np.ones(len(train)), (geo[train], bins[train])),
             shape=(n_geo, K_used)).tocsr()
@@ -654,7 +742,7 @@ def select_shrink(F: npt.ArrayLike, geo: npt.ArrayLike,
 
 def fit_posterior(
         F: npt.ArrayLike, geo: npt.ArrayLike, prior: npt.ArrayLike, K: int,
-        seed: int = 0, shrink: float = 0.0,
+        seed: int = 0, shrink: float = 0.0, cluster_method: str = "minibatch",
 ) -> tuple[Array, IntArray, int, Array]:
     """lBISG posterior for all observations.
 
@@ -669,7 +757,8 @@ def fit_posterior(
     """
     Z = logodds(F)
     geo, prior, n_geo, w, M = _geo_setup(geo, prior)
-    bins, K_used = kmeans_occupied(Z, np.arange(len(Z)), K, seed)
+    bins, K_used = kmeans_occupied(Z, np.arange(len(Z)), K, seed,
+                                   cluster_method)
     C = sparse.coo_matrix((np.ones(len(Z)), (geo, bins)),
                           shape=(n_geo, K_used)).tocsr()
     Pi = wls_pi(C, M, w, np.ones(n_geo))
@@ -693,6 +782,7 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
                 embedding: str = "intfloat/multilingual-e5-large",
                 shrink: float | str = 0.0,
                 shrink_grid: Sequence[float] | None = None,
+                cluster_method: str = "minibatch",
                 ) -> dict[str, Any]:
     """lBISG for one name field.
 
@@ -718,6 +808,8 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
         shrink: weight on the cluster share in P(B = b | R = r), a number in
             [0, 1), or "auto" to choose it with select_shrink().
         shrink_grid: candidate weights for shrink="auto".
+        cluster_method: k-means implementation, see kmeans_occupied()
+            (method).
 
     Returns:
         dict with posterior (N, R), K, K_used, Q (list of (K, Q(K)) or None),
@@ -750,7 +842,8 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
                              geo_folds_J=geo_folds_J, verbose=verbose,
                              k_method=k_method, val_frac=val_frac,
                              split_seed=split_seed, shrink=shrink,
-                             shrink_grid=shrink_grid)
+                             shrink_grid=shrink_grid,
+                             cluster_method=cluster_method)
     res["epochs"] = [info[k]["selected_epochs"] for k in sorted(info)]
     res["model_state"] = state
     return res
@@ -763,6 +856,7 @@ def lbisg_field_scores(F: npt.ArrayLike, geo: npt.ArrayLike,
                        k_method: str = "split", val_frac: float = 0.2,
                        split_seed: int = 0, shrink: float | str = 0.0,
                        shrink_grid: Sequence[float] | None = None,
+                       cluster_method: str = "minibatch",
                        ) -> dict[str, Any]:
     """lBISG for one name field from given list scores.
 
@@ -773,7 +867,8 @@ def lbisg_field_scores(F: npt.ArrayLike, geo: npt.ArrayLike,
     Args:
         F: (N, L) list scores per person, in (0, 1).
         geo, prior, K, grid, geo_folds_J, verbose, k_method, val_frac,
-            split_seed, shrink, shrink_grid: see lbisg_field().
+            split_seed, shrink, shrink_grid, cluster_method: see
+            lbisg_field().
 
     Returns:
         dict with posterior (N, R), K, K_used, Q (list of (K, Q(K)) or None),
@@ -786,7 +881,8 @@ def lbisg_field_scores(F: npt.ArrayLike, geo: npt.ArrayLike,
         K, curve = select_K(F, geo, prior, grid=grid, J=int(geo_folds_J),
                             verbose=verbose, method=k_method,
                             val_frac=float(val_frac),
-                            split_seed=int(split_seed))
+                            split_seed=int(split_seed),
+                            cluster_method=cluster_method)
         _log(verbose, f"  selected K = {K}")
     shrink_curve: list[tuple[float, float]] | None = None
     if isinstance(shrink, str):
@@ -795,12 +891,13 @@ def lbisg_field_scores(F: npt.ArrayLike, geo: npt.ArrayLike,
         shrink, shrink_curve = select_shrink(
             F, geo, prior, int(K), grid=shrink_grid, J=int(geo_folds_J),
             verbose=verbose, method=k_method, val_frac=float(val_frac),
-            split_seed=int(split_seed))
+            split_seed=int(split_seed), cluster_method=cluster_method)
         _log(verbose, f"  selected shrink = {shrink:g}")
     shrink = float(shrink)
     if not 0 <= shrink < 1:
         raise ValueError("shrink must be in [0, 1)")
-    post, _, K_used, _ = fit_posterior(F, geo, prior, int(K), shrink=shrink)
+    post, _, K_used, _ = fit_posterior(F, geo, prior, int(K), shrink=shrink,
+                                       cluster_method=cluster_method)
     return dict(posterior=post, K=int(K), K_used=int(K_used), Q=curve,
                 shrink=shrink, Q_shrink=shrink_curve, scores=F)
 

@@ -341,6 +341,15 @@ setup_lbisg()
 # 'r-ebisg' virtualenv.
 ```
 
+By default, the list scores are clustered with scikit-learn's mini-batch k-means on the CPU. For large files, `lbisg_control(cluster.method = "emeans")` uses e-means, a mini-batch k-means that is much faster on a GPU and better separates clusters of rare names, and `cluster.method = "faiss"` uses exact k-means in faiss. Both require faiss, and e-means also requires the faiss source code, because it is not yet in the released faiss packages:
+
+``` r
+setup_lbisg(cluster.method = "emeans", gpu = TRUE)  # also installs faiss
+# then, in a shell: git clone https://github.com/facebookresearch/faiss
+Sys.setenv(WRU_EMEANS_PATH = "/path/to/faiss/contrib")
+fit <- lbisg(..., control = lbisg_control(cluster.method = "emeans"))
+```
+
 For Census racial groups, supply `lists` as a named list with dictionary keys `whi`, `bla`, `his` and `asi`. When any of these are missing a list, they receive one constructed from the Census name table (the names that are most distinctive of that group). `oth` may have its own list or be left as the residual group:
 
 ``` r

@@ -74,6 +74,7 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
                   K = NULL, control = lbisg_control(), verbose = TRUE,
                   pretrained = NULL) {
   control <- utils::modifyList(lbisg_control(), control)
+  ensure_lbisg_python(control$cluster.method)
   n <- length(names)
   if (length(geo) != n) {
     stop("'names' and 'geo' must have the same length.")
@@ -249,6 +250,19 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #'   names and saved together in this file, which can be passed to
 #'   \code{\link{lbisg}} as \code{pretrained} in later runs. The directory is
 #'   created if it does not exist.
+#' @param cluster.method Implementation of \eqn{k}-means for the clusters of
+#'   list scores. \code{"minibatch"} (the default) uses scikit-learn's
+#'   mini-batch \eqn{k}-means on the CPU. \code{"faiss"} uses exact
+#'   \eqn{k}-means in faiss, weighted by the number of people with each vector
+#'   of scores, on the GPU when one is available. \code{"emeans"} uses
+#'   e-means, a mini-batch \eqn{k}-means with averaged cluster counts and
+#'   sums and revival of little-used centres, which is much faster on a GPU
+#'   and better separates clusters of rare names; it requires the e-means code
+#'   of faiss (\code{contrib/e_means}), which is not in the released faiss
+#'   packages: set the environment variable \code{WRU_EMEANS_PATH} to the
+#'   \code{contrib} directory of a faiss source checkout.
+#' @param keep.scores Keep the cross-fitted list scores of each name field in
+#'   the fit (\code{fit$fields$surname$scores}, one row per person).
 #' @return A named list.
 #' @export
 lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
@@ -258,8 +272,10 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
                           gamma = 0, exhaustive = FALSE,
                           shrink = 0, shrink.grid = NULL,
                           embedding.model = "intfloat/multilingual-e5-large",
-                          save.models = NULL) {
+                          save.models = NULL, keep.scores = FALSE,
+                          cluster.method = c("minibatch", "faiss", "emeans")) {
   K.method <- match.arg(K.method)
+  cluster.method <- match.arg(cluster.method)
   if (!(identical(shrink, "auto") ||
         (is.numeric(shrink) && length(shrink) == 1 && shrink >= 0 &&
          shrink < 1))) {
@@ -278,7 +294,8 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
     max.epochs = max.epochs, patience = patience, batch.size = batch.size,
     seed = seed, lambda = lambda, gamma = gamma, exhaustive = exhaustive,
     shrink = shrink, shrink.grid = shrink.grid,
-    embedding.model = embedding.model, save.models = save.models
+    embedding.model = embedding.model, save.models = save.models,
+    keep.scores = keep.scores, cluster.method = cluster.method
   )
 }
 
@@ -451,13 +468,15 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
       k_method = control$K.method, val_frac = as.numeric(control$val.frac),
       split_seed = as.integer(control$split.seed),
       shrink = lbisg_shrink_args(control)$shrink,
-      shrink_grid = lbisg_shrink_args(control)$shrink_grid
+      shrink_grid = lbisg_shrink_args(control)$shrink_grid,
+      cluster_method = control$cluster.method
     )
     cv <- lbisg_curves(res)
     return(list(posterior = as.matrix(res$posterior), K = res$K,
                 K.used = res$K_used, Q = cv$Q, shrink = res$shrink,
                 Q.shrink = cv$Q.shrink, epochs = NULL,
-                lists = unlist(sc[[2]])))
+                lists = unlist(sc[[2]]),
+                scores = if (isTRUE(control$keep.scores)) as.matrix(res$scores) else NULL))
   }
   onm <- lbisg_list_matrix(uniq, lst)
 
@@ -497,7 +516,8 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
     groups = names(lst),
     embedding = lbisg_transformer(control$embedding.model),
     shrink = lbisg_shrink_args(control)$shrink,
-    shrink_grid = lbisg_shrink_args(control)$shrink_grid
+    shrink_grid = lbisg_shrink_args(control)$shrink_grid,
+    cluster_method = control$cluster.method
   )
 
   cv <- lbisg_curves(res)
@@ -509,7 +529,8 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
     shrink = res$shrink,
     Q.shrink = cv$Q.shrink,
     epochs = unlist(res$epochs),
-    model.state = res$model_state
+    model.state = res$model_state,
+    scores = if (isTRUE(control$keep.scores)) as.matrix(res$scores) else NULL
   )
 }
 
@@ -771,11 +792,28 @@ lbisg_check_lists <- function(lists, arg) {
 #' weights are downloaded, because the list models are trained on the supplied
 #' lists.
 #'
+#' With \code{cluster.method = "faiss"} or \code{"emeans"}, the faiss package
+#' is also installed, for the alternative implementations of \eqn{k}-means in
+#' \code{\link{lbisg_control}}. e-means itself is not in the released faiss
+#' packages and cannot be installed with pip. To use it, clone the faiss
+#' repository (\code{git clone https://github.com/facebookresearch/faiss}) and,
+#' before the first call to \code{\link{lbisg}} in a session, set
+#' \code{Sys.setenv(WRU_EMEANS_PATH = "<path to faiss>/contrib")}. e-means is
+#' fastest on an NVIDIA GPU, with a CUDA build of torch.
+#'
 #' @param envname Name of the Python virtual environment. Defaults to
 #'   \code{"r-ebisg"}, the environment that \code{\link{setup_ebisg}} also
 #'   uses.
+#' @param cluster.method The \code{cluster.method} of
+#'   \code{\link{lbisg_control}} to be used. With \code{"faiss"} or
+#'   \code{"emeans"}, the faiss package is also installed.
+#' @param gpu Install the CUDA 12 build of faiss (\code{faiss-gpu-cu12},
+#'   Linux only) instead of \code{faiss-cpu}.
 #' @export
-setup_lbisg <- function(envname = "r-ebisg") {
+setup_lbisg <- function(envname = "r-ebisg",
+                        cluster.method = c("minibatch", "faiss", "emeans"),
+                        gpu = FALSE) {
+  cluster.method <- match.arg(cluster.method)
   if (!requireNamespace("reticulate", quietly = TRUE)) {
     stop(
       "The 'reticulate' package is required for lBISG. ",
@@ -783,18 +821,27 @@ setup_lbisg <- function(envname = "r-ebisg") {
     )
   }
   message("Installing Python packages into virtualenv '", envname, "'...")
-  reticulate::py_install(
-    c("sentence-transformers", "torch", "scikit-learn", "scipy"),
-    pip = TRUE, envname = envname
-  )
+  pkgs <- c("sentence-transformers", "torch", "scikit-learn", "scipy")
+  if (cluster.method != "minibatch") {
+    pkgs <- c(pkgs, if (isTRUE(gpu)) "faiss-gpu-cu12" else "faiss-cpu")
+  }
+  reticulate::py_install(pkgs, pip = TRUE, envname = envname)
   reticulate::use_virtualenv(envname, required = TRUE)
+  if (cluster.method == "emeans") {
+    message(
+      "e-means is not in the released faiss packages. Clone the faiss ",
+      "repository (git clone https://github.com/facebookresearch/faiss) and ",
+      "set Sys.setenv(WRU_EMEANS_PATH = \"<path to faiss>/contrib\") before ",
+      "calling lbisg()."
+    )
+  }
   message("lBISG setup complete.")
 }
 
 
 #' Check that Python dependencies for lBISG are available
 #' @keywords internal
-ensure_lbisg_python <- function() {
+ensure_lbisg_python <- function(cluster.method = "minibatch") {
   if (!requireNamespace("reticulate", quietly = TRUE)) {
     stop(
       "The 'reticulate' package is required for model='lBISG'. ",
@@ -810,6 +857,26 @@ ensure_lbisg_python <- function() {
         "Run setup_lbisg() to configure the environment."
       )
     }
+  }
+  if (cluster.method %in% c("faiss", "emeans") &&
+      !reticulate::py_module_available("faiss")) {
+    stop(
+      "Python package 'faiss' is required for cluster.method = '",
+      cluster.method, "'.\n",
+      "Run setup_lbisg(cluster.method = '", cluster.method,
+      "') to install it."
+    )
+  }
+  if (cluster.method == "emeans" &&
+      !reticulate::py_module_available("faiss.contrib.e_means") &&
+      !nzchar(Sys.getenv("WRU_EMEANS_PATH"))) {
+    stop(
+      "cluster.method = 'emeans' requires the e-means code of faiss, which ",
+      "is not in the released faiss packages. Clone the faiss repository ",
+      "(git clone https://github.com/facebookresearch/faiss) and set ",
+      "Sys.setenv(WRU_EMEANS_PATH = \"<path to faiss>/contrib\"), or use ",
+      "cluster.method = 'faiss' or 'minibatch'."
+    )
   }
 }
 

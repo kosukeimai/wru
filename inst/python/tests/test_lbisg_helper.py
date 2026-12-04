@@ -461,3 +461,26 @@ def test_list_quality_binary_dominance() -> None:
     geo, _, onmat = people_from_shares(shares, rates)
     res = lb.list_quality(onmat, geo, shares[geo])
     np.testing.assert_allclose(res["D"], 0.5, atol=1e-8)
+
+
+def test_kmeans_occupied_rejects_an_unknown_cluster_method() -> None:
+    Z = np.random.default_rng(0).normal(size=(50, 2))
+    with pytest.raises(ValueError):
+        lb.kmeans_occupied(Z, np.arange(50), 5, 0, "lloyd")
+
+
+@pytest.mark.parametrize("method", ["faiss", "emeans"])
+def test_kmeans_occupied_alternative_methods(method: str) -> None:
+    if method == "faiss":
+        pytest.importorskip("faiss")
+    else:
+        try:
+            lb._emeans_class()
+        except ImportError:
+            pytest.skip("faiss contrib/e_means not available")
+    rng = np.random.default_rng(3)
+    Z = np.round(rng.normal(size=(3000, 3)), 1)
+    rows = np.sort(rng.choice(3000, 2000, replace=False))
+    labels, K_used = lb.kmeans_occupied(Z, rows, 50, 0, method)
+    assert set(labels[rows]) == set(range(K_used))
+    assert labels.max() < K_used <= 50

@@ -4,12 +4,23 @@
 \alias{setup_lbisg}
 \title{Set up Python environment for lBISG predictions}
 \usage{
-setup_lbisg(envname = "r-ebisg")
+setup_lbisg(
+  envname = "r-ebisg",
+  cluster.method = c("minibatch", "faiss", "emeans"),
+  gpu = FALSE
+)
 }
 \arguments{
 \item{envname}{Name of the Python virtual environment. Defaults to
 \code{"r-ebisg"}, the environment that \code{\link{setup_ebisg}} also
 uses.}
+
+\item{cluster.method}{The \code{cluster.method} of
+\code{\link{lbisg_control}} to be used. With \code{"faiss"} or
+\code{"emeans"}, the faiss package is also installed.}
+
+\item{gpu}{Install the CUDA 12 build of faiss (\code{faiss-gpu-cu12},
+Linux only) instead of \code{faiss-cpu}.}
 }
 \description{
 Installs the Python packages that lBISG requires: sentence-transformers,
@@ -17,4 +28,14 @@ torch, scikit-learn and scipy. Run once before
 \code{predict_race(..., model = "lBISG")} or \code{\link{lbisg}}. No model
 weights are downloaded, because the list models are trained on the supplied
 lists.
+}
+\details{
+With \code{cluster.method = "faiss"} or \code{"emeans"}, the faiss package
+is also installed, for the alternative implementations of \eqn{k}-means in
+\code{\link{lbisg_control}}. e-means itself is not in the released faiss
+packages and cannot be installed with pip. To use it, clone the faiss
+repository (\code{git clone https://github.com/facebookresearch/faiss}) and,
+before the first call to \code{\link{lbisg}} in a session, set
+\code{Sys.setenv(WRU_EMEANS_PATH = "<path to faiss>/contrib")}. e-means is
+fastest on an NVIDIA GPU, with a CUDA build of torch.
 }
