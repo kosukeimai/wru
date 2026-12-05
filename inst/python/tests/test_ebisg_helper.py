@@ -4,6 +4,7 @@ The embedding model is replaced by a stub, so the tests need no download.
 """
 from __future__ import annotations
 
+import os
 import sys
 import types
 from pathlib import Path
@@ -96,11 +97,68 @@ def test_get_embedding_model_loads_each_model_once(
 
 
 def test_embed_names_returns_normalized_float32_embeddings(
-        stub_encoder: type[StubEncoder]) -> None:
+        stub_encoder: type[StubEncoder],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     out = eb.embed_names(("WANTCHEKON", "RATKOVIC"), model_name="m1",
                          batch_size=7)
     assert out.dtype == np.float32 and out.shape == (2, 3)
-    call = eb.get_embedding_model("m1", None).calls[0]
+    call = eb.get_embedding_model("m1", None, "cpu").calls[0]
     assert call["names"] == ["WANTCHEKON", "RATKOVIC"]
     assert call["normalize_embeddings"] is True
     assert call["batch_size"] == 7
+
+
+def test_embed_names_uses_the_gpu_when_available(
+        stub_encoder: type[StubEncoder],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    eb.embed_names(["A"], model_name="m1")
+    assert eb.get_embedding_model("m1", None, "cuda").kwargs["device"] == "cuda"
+
+
+def test_resolve_backend_prefers_gpu_then_fastembed(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert eb.resolve_backend("auto", "m") == "sentence-transformers"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(eb, "fastembed_supports", lambda m: m == "m")
+    assert eb.resolve_backend("auto", "m") == "fastembed"
+    assert eb.resolve_backend("auto", "other") == "sentence-transformers"
+    assert eb.resolve_backend("fastembed", "other") == "fastembed"
+    with pytest.raises(ValueError, match="backend"):
+        eb.resolve_backend("onnx", "m")
+
+
+class StubFastEmbed:
+    """Stand-in for a fastembed TextEmbedding: unnormalized embeddings."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def embed(self, names: list[str], batch_size: int) -> Iterator[np.ndarray]:
+        self.calls.append(dict(names=names, batch_size=batch_size))
+        for i, _ in enumerate(names):
+            yield np.array([3.0 * (i + 1), 4.0 * (i + 1), 0.0])
+
+
+def test_embed_names_with_fastembed_normalizes(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = StubFastEmbed()
+    monkeypatch.setattr(eb, "get_fastembed_model", lambda m, c: stub)
+    out = eb.embed_names(["A", "B"], model_name="m", backend="fastembed",
+                         batch_size=5)
+    assert out.dtype == np.float32
+    np.testing.assert_allclose(out, [[0.6, 0.8, 0], [0.6, 0.8, 0]], atol=1e-6)
+    assert stub.calls == [dict(names=["A", "B"], batch_size=5)]
+
+
+@pytest.mark.skipif(not eb.fastembed_supports("intfloat/multilingual-e5-large")
+                    or os.environ.get("WRU_TEST_DOWNLOADS") != "1",
+                    reason="needs fastembed, sentence-transformers and the "
+                           "model weights (set WRU_TEST_DOWNLOADS=1)")
+def test_fastembed_matches_sentence_transformers() -> None:
+    names = ["WANTCHEKON", "RATKOVIC", "NGUYEN", "GARCIA", "O'BRIEN"]
+    a = eb.embed_names(names, backend="fastembed")
+    b = eb.embed_names(names, backend="sentence-transformers")
+    assert (a * b).sum(1).min() > 0.9999

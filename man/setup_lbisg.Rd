@@ -24,6 +24,7 @@ Linux only) instead of \code{faiss-cpu}.}
 }
 \description{
 Installs the Python packages that lBISG requires: sentence-transformers,
+fastembed (fast embedding on the CPU),
 torch, scikit-learn and scipy. Run once before
 \code{predict_race(..., model = "lBISG")} or \code{\link{lbisg}}. No model
 weights are downloaded, because the list models are trained on the supplied

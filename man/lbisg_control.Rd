@@ -71,7 +71,9 @@ place of the cross-validation over \code{max.epochs}. The
 cross-validation is most of the cost of training; in the national voter
 file, the number of epochs it selected varied with the random seed, and 1,
 2 or 3 epochs gave list scores that differed by no more than a change of
-seed. \code{epochs = 2} is about five times faster.}
+seed. \code{epochs = 2} is about five times faster.
+Approximate running times for each option are listed in
+\code{system.file("LBISG_TIMINGS.md", package = "wru")}.}
 
 \item{sampling}{How the minibatches of the list models are drawn. With
 \code{"people"} (the default), names are drawn with probability

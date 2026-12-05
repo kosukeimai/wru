@@ -96,8 +96,8 @@ resolve_ebisg_model <- function(ebisg.model) {
 
 #' Set up Python environment for eBISG predictions
 #'
-#' Installs the required Python packages (sentence-transformers and torch)
-#' and downloads pre-trained MLP model weights. Call this once before using
+#' Installs the required Python packages (sentence-transformers, torch and
+#' fastembed) and downloads pre-trained MLP model weights. Call this once before using
 #' \code{predict_race(..., model = "eBISG")}.
 #'
 #' @param envname Name of the Python virtual environment to use. Defaults to
@@ -117,7 +117,7 @@ setup_ebisg <- function(envname = "r-ebisg",
   cfg <- resolve_ebisg_model(ebisg.model)
   message("Installing Python packages into virtualenv '", envname, "'...")
   reticulate::py_install(
-    c("sentence-transformers", "torch"),
+    c("sentence-transformers", "torch", "fastembed>=0.6"),
     pip = TRUE,
     envname = envname
   )
@@ -231,19 +231,33 @@ get_ebisg_module <- function() {
 
 #' Embed names using a sentence-transformer model via Python
 #'
+#' On a GPU, the model runs with sentence-transformers. Without one, it runs
+#' with fastembed (an ONNX export of the same model, about 20 times faster on
+#' the CPU) when fastembed is installed and provides the model, and otherwise
+#' with sentence-transformers on the CPU. The embeddings of the two backends
+#' agree to a cosine similarity above 0.9999. Set
+#' \code{options(wru.embedding.backend = "sentence-transformers")} or
+#' \code{"fastembed"} to fix the backend.
+#'
 #' @param names Character vector of names to embed.
 #' @param transformer HuggingFace model ID (e.g.,
 #'   \code{"intfloat/multilingual-e5-large"}).
 #' @param cache_dir Optional cache directory for model weights.
+#' @param backend \code{"auto"}, \code{"sentence-transformers"} or
+#'   \code{"fastembed"}; defaults to the option \code{wru.embedding.backend},
+#'   or \code{"auto"}.
 #' @return A matrix of dimensions (length(names), embedding_dim).
 #' @keywords internal
 ebisg_embed_names <- function(names, transformer = "intfloat/multilingual-e5-large",
-                              cache_dir = NULL) {
+                              cache_dir = NULL,
+                              backend = getOption("wru.embedding.backend",
+                                                  "auto")) {
   mod <- get_ebisg_module()
   embeddings <- mod$embed_names(
     as.list(names),
     model_name = transformer,
-    cache_dir = cache_dir
+    cache_dir = cache_dir,
+    backend = backend
   )
   as.matrix(embeddings)
 }

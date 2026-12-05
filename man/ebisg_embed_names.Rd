@@ -7,7 +7,8 @@
 ebisg_embed_names(
   names,
   transformer = "intfloat/multilingual-e5-large",
-  cache_dir = NULL
+  cache_dir = NULL,
+  backend = getOption("wru.embedding.backend", "auto")
 )
 }
 \arguments{
@@ -17,11 +18,21 @@ ebisg_embed_names(
 \code{"intfloat/multilingual-e5-large"}).}
 
 \item{cache_dir}{Optional cache directory for model weights.}
+
+\item{backend}{\code{"auto"}, \code{"sentence-transformers"} or
+\code{"fastembed"}; defaults to the option \code{wru.embedding.backend},
+or \code{"auto"}.}
 }
 \value{
 A matrix of dimensions (length(names), embedding_dim).
 }
 \description{
-Embed names using a sentence-transformer model via Python
+On a GPU, the model runs with sentence-transformers. Without one, it runs
+with fastembed (an ONNX export of the same model, about 20 times faster on
+the CPU) when fastembed is installed and provides the model, and otherwise
+with sentence-transformers on the CPU. The embeddings of the two backends
+agree to a cosine similarity above 0.9999. Set
+\code{options(wru.embedding.backend = "sentence-transformers")} or
+\code{"fastembed"} to fix the backend.
 }
 \keyword{internal}

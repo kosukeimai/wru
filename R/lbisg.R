@@ -225,6 +225,8 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #'   file, the number of epochs it selected varied with the random seed, and 1,
 #'   2 or 3 epochs gave list scores that differed by no more than a change of
 #'   seed. \code{epochs = 2} is about five times faster.
+#'   Approximate running times for each option are listed in
+#'   \code{system.file("LBISG_TIMINGS.md", package = "wru")}.
 #' @param sampling How the minibatches of the list models are drawn. With
 #'   \code{"people"} (the default), names are drawn with probability
 #'   proportional to the number of people with each name, and an epoch is the
@@ -927,6 +929,7 @@ lbisg_check_lists <- function(lists, arg) {
 #' Set up Python environment for lBISG predictions
 #'
 #' Installs the Python packages that lBISG requires: sentence-transformers,
+#' fastembed (fast embedding on the CPU),
 #' torch, scikit-learn and scipy. Run once before
 #' \code{predict_race(..., model = "lBISG")} or \code{\link{lbisg}}. No model
 #' weights are downloaded, because the list models are trained on the supplied
@@ -961,7 +964,8 @@ setup_lbisg <- function(envname = "r-ebisg",
     )
   }
   message("Installing Python packages into virtualenv '", envname, "'...")
-  pkgs <- c("sentence-transformers", "torch", "scikit-learn", "scipy")
+  pkgs <- c("sentence-transformers", "torch", "scikit-learn", "scipy",
+            "fastembed>=0.6")
   if (cluster.method != "minibatch") {
     pkgs <- c(pkgs, if (isTRUE(gpu)) "faiss-gpu-cu12" else "faiss-cpu")
   }

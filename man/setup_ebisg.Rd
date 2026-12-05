@@ -17,7 +17,7 @@ setup_ebisg(
 \code{"intfloat/multilingual-e5-large"}.}
 }
 \description{
-Installs the required Python packages (sentence-transformers and torch)
-and downloads pre-trained MLP model weights. Call this once before using
+Installs the required Python packages (sentence-transformers, torch and
+fastembed) and downloads pre-trained MLP model weights. Call this once before using
 \code{predict_race(..., model = "eBISG")}.
 }

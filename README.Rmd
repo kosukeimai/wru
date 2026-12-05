@@ -318,7 +318,7 @@ setup_lbisg()
 # 'r-ebisg' virtualenv.
 ```
 
-The list scores are clustered with e-means, a mini-batch k-means that is much faster on a GPU and better separates clusters of rare names, when it is installed, and otherwise with scikit-learn's mini-batch k-means on the CPU (`lbisg_control(cluster.method = "auto")`, the default; `"emeans"`, `"minibatch"` and `"faiss"`, exact k-means in faiss, fix the method). e-means requires faiss and the faiss source code, because it is not yet in the released faiss packages:
+The list scores are clustered with e-means, a mini-batch k-means that is much faster on a GPU and better separates clusters of rare names, when it is installed, and otherwise with scikit-learn's mini-batch k-means on the CPU (`lbisg_control(cluster.method = "auto")`, the default; `"emeans"`, `"minibatch"` and `"faiss"`, exact k-means in faiss, fix the method). Approximate running times for each option, from a national voter file to small files, are in [inst/LBISG_TIMINGS.md](inst/LBISG_TIMINGS.md). e-means requires faiss and the faiss source code, because it is not yet in the released faiss packages:
 
 ``` r
 setup_lbisg(cluster.method = "emeans", gpu = TRUE)  # also installs faiss
