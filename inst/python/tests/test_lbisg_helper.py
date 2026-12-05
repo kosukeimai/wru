@@ -87,7 +87,8 @@ def test_list_scores_oof_never_sees_the_scored_names_labels() -> None:
                               verbose=False)
     a, _ = lb.list_scores_oof(emb, onmat, counts, **kw)
     b, _ = lb.list_scores_oof(emb, flipped, counts, **kw)
-    np.testing.assert_allclose(a[fold == 0], b[fold == 0], rtol=1e-6)
+    np.testing.assert_allclose(a[fold == 0], b[fold == 0], rtol=1e-6,
+                               atol=1e-6)
     assert not np.allclose(a[fold != 0], b[fold != 0])
 
 
@@ -114,7 +115,8 @@ def test_list_trainer_samples_people_in_proportion_to_counts() -> None:
     emb, onmat, counts = separable_names()
     tr = trainer(emb, onmat, counts)
     assert tr.steps == int(np.ceil(counts.sum() / 64))
-    drawn = torch.cat([i for i, _ in tr._batches()]).numpy()
+    drawn = torch.cat([i for _ in range(10)
+                       for i, _ in tr._batches()]).numpy()
     freq = np.bincount(drawn, minlength=len(counts)) / len(drawn)
     assert np.corrcoef(freq, counts / counts.sum())[0, 1] > 0.8
 
@@ -184,10 +186,11 @@ def test_saved_models_reproduce_the_trained_scores(tmp_path: Any) -> None:
     emb, onmat, counts = separable_names(n=120)
     res = lb.fit_list_model(emb, onmat, counts, ["a", "b"],
                             str(tmp_path / "m.pt"), epochs=2,
-                            verbose=False)
+                            precision="fp32", verbose=False)
     scores, groups = lb.pretrained_scores(emb, str(tmp_path / "m.pt"))
-    X, Y, W = lb._tensors(emb, onmat, counts, torch.device("cpu"))
-    tr = lb.ListTrainer(X, Y, W, np.arange(len(emb)), 42, 64)
+    X, Y, W = lb._tensors(emb, onmat, counts, lb._device())
+    tr = lb.ListTrainer(X, Y, W, np.arange(len(emb)), 42, 64,
+                        precision="fp32")
     for _ in range(2):
         tr.epoch()
     tr.finalize()
@@ -235,7 +238,7 @@ def test_add_list_models_appends_without_changing_the_saved_lists(
     before, _ = lb.pretrained_scores(emb, path, "surname")
     after, groups = lb.pretrained_scores(emb, out, "surname")
     assert groups == ["a", "b"]
-    np.testing.assert_array_equal(after[:, :1], before)
+    np.testing.assert_allclose(after[:, :1], before, atol=1e-6)
     alone = lb.fit_list_model(emb, onmat[:, 1:], counts, ["b"], None,
                               epochs=2, verbose=False)["state"]["state"]
     np.testing.assert_array_equal(

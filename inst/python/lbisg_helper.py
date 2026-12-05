@@ -270,7 +270,7 @@ class ListTrainer:
                       else int(np.ceil(len(train) / self.batch)))
         # Layer 1 is evaluated once per distinct name in a minibatch, except
         # in bf16, where the products are cheap enough that this does not pay.
-        self.dedup = sampling == "people" and precision != "bf16"
+        self.dedup = sampling == "people" and self.precision != "bf16"
         self.t = 0
         self.shadow = ([p.detach().clone() for p in self.model.parameters()]
                        if ema is not None else None)
@@ -295,25 +295,29 @@ class ListTrainer:
         m = self.model
         m.train()
         params = list(m.parameters())
-        with _precision(self.precision, self.device):
-            for i, w in self._batches():
+        for i, w in self._batches():
+            # The precision context (autocast) covers the forward pass of one
+            # minibatch only: autocast caches its casts of the weights until
+            # the context exits, so a context around several optimizer steps
+            # would reuse stale weights.
+            with _precision(self.precision, self.device):
                 if self.dedup:
                     uq, inv = torch.unique(i, return_inverse=True)
                     out = m(self.X[uq].float(), inv)
                 else:
                     out = m(self.X[i].float())
-                loss = self.bce(out.float(), self.Y[i].float())
-                loss = (loss * w[:, None]).mean() if w is not None \
-                    else loss.mean()
-                self.opt.zero_grad(set_to_none=True)
-                loss.backward()
-                self.opt.step()
-                if self.shadow is not None:
-                    self.t += 1
-                    d = min(self.ema, (1 + self.t) / (10 + self.t))
-                    with torch.no_grad():
-                        for e, p in zip(self.shadow, params):
-                            e.lerp_(p.detach(), 1 - d)
+            loss = self.bce(out.float(), self.Y[i].float())
+            loss = (loss * w[:, None]).mean() if w is not None \
+                else loss.mean()
+            self.opt.zero_grad(set_to_none=True)
+            loss.backward()
+            self.opt.step()
+            if self.shadow is not None:
+                self.t += 1
+                d = min(self.ema, (1 + self.t) / (10 + self.t))
+                with torch.no_grad():
+                    for e, p in zip(self.shadow, params):
+                        e.lerp_(p.detach(), 1 - d)
 
     @contextlib.contextmanager
     def _eval_weights(self) -> Iterator[None]:
