@@ -25,8 +25,9 @@ Example:
 """
 from __future__ import annotations
 
+import contextlib
 import warnings
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import numpy as np
 import numpy.typing as npt
@@ -87,8 +88,15 @@ def name_folds(counts: npt.ArrayLike, J: int = 5,
     return fold
 
 
-def _make_net(input_dim: int, hidden_dims: Sequence[int] = (256, 128),
-              dropout: float = 0.3) -> nn.Sequential:
+SAMPLINGS = ("people", "names")
+PRECISIONS = ("auto", "fp32", "tf32", "bf16")
+MIN_STEPS = 200  # minibatches per epoch for the automatic batch size
+HIDDEN = (256, 128)
+DROPOUT = 0.3
+
+
+def _make_net(input_dim: int, hidden_dims: Sequence[int] = HIDDEN,
+              dropout: float = DROPOUT) -> nn.Sequential:
     """Linear -> ReLU -> Dropout per hidden layer, then one output logit."""
     layers: list[nn.Module] = []
     prev = input_dim
@@ -99,116 +107,356 @@ def _make_net(input_dim: int, hidden_dims: Sequence[int] = (256, 128),
     return nn.Sequential(*layers)
 
 
-class PerListModel:
-    """A separate network for each list.
+class StackedLists(nn.Module):
+    """A separate network for each list, held as batched weights.
 
-    The networks share no parameters, and each network has a separate
-    optimizer. Training the networks together therefore produces the same
-    result as training them one at a time.
+    Each list has its own network (D -> 256 -> 128 -> 1, ReLU, dropout 0.3),
+    and the networks share no parameters. The networks are initialised as
+    _make_net() networks built one after another with torch seed `seed`, and
+    are evaluated together: the first layers of all lists as one matrix
+    product and the later layers as batched products.
 
     Args:
         input_dim: dimensionality of the name embedding.
         n_lists: number of lists.
         seed: torch seed for the initial weights.
-        device: torch device.
     """
 
-    def __init__(self, input_dim: int, n_lists: int, seed: int,
-                 device: torch.device) -> None:
-        torch.manual_seed(seed)
-        self.device = device
-        self.nets = [_make_net(input_dim).to(device) for _ in range(n_lists)]
-        self.opts = [
-            torch.optim.Adam(net.parameters(), 1e-3, weight_decay=1e-5)
-            for net in self.nets
-        ]
-        self.bce = nn.BCEWithLogitsLoss(reduction="none")
+    def __init__(self, input_dim: int, n_lists: int, seed: int) -> None:
+        super().__init__()
+        h1, h2 = HIDDEN
+        self.L, self.h1, self.h2 = n_lists, h1, h2
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            nets = [_make_net(input_dim) for _ in range(n_lists)]
+        lin = [[m for m in net if isinstance(m, nn.Linear)] for net in nets]
+        with torch.no_grad():
+            self.W1 = nn.Parameter(torch.cat([l[0].weight.T for l in lin], 1))
+            self.b1 = nn.Parameter(torch.cat([l[0].bias for l in lin]))
+            self.W2 = nn.Parameter(torch.stack([l[1].weight.T for l in lin]))
+            self.b2 = nn.Parameter(torch.stack([l[1].bias for l in lin]))
+            self.W3 = nn.Parameter(torch.stack([l[2].weight.T for l in lin]))
+            self.b3 = nn.Parameter(torch.stack([l[2].bias for l in lin]))
+        self.gen: torch.Generator | None = None
 
-    def _logits(self, X: torch.Tensor, j: torch.Tensor) -> torch.Tensor:
-        return torch.cat([net(X[j]) for net in self.nets], 1)
+    def _drop(self, h: torch.Tensor) -> torch.Tensor:
+        if not self.training:
+            return h
+        keep = torch.empty_like(h).bernoulli_(1 - DROPOUT, generator=self.gen)
+        return h * keep / (1 - DROPOUT)
 
-    def train_epoch(self, X: torch.Tensor, Y: torch.Tensor,
-                    W: torch.Tensor, idx: IntArray,
-                    rng: np.random.RandomState, batch_size: int) -> None:
-        """One pass over the names `idx` in random order.
+    def forward(self, x: torch.Tensor,
+                inv: torch.Tensor | None = None) -> torch.Tensor:
+        """Logits (B, L) for the embeddings x (U, D).
 
-        The loss for each name is weighted by the number of people with that
-        name.
+        With `inv`, the first layer is evaluated once for each row of x and
+        row b of the batch is row inv[b] of x.
         """
-        for net in self.nets:
-            net.train()
-        perm = idx[rng.permutation(len(idx))]
-        for start in range(0, len(perm), batch_size):
-            i = torch.as_tensor(perm[start:start + batch_size],
-                                device=self.device)
-            xb, wb = X[i], W[i]
-            for k, (net, opt) in enumerate(zip(self.nets, self.opts)):
-                opt.zero_grad(set_to_none=True)
-                loss = (self.bce(net(xb)[:, 0], Y[i, k]) * wb).mean()
+        h = torch.relu(torch.addmm(self.b1, x, self.W1))
+        if inv is not None:
+            h = h.index_select(0, inv)
+        B = h.shape[0]
+        h = self._drop(h).view(B, self.L, self.h1).transpose(0, 1)
+        h = torch.relu(torch.baddbmm(self.b2.unsqueeze(1), h, self.W2))
+        h = self._drop(h)
+        return torch.baddbmm(self.b3.unsqueeze(1), h, self.W3)[..., 0].T
+
+
+def resolve_precision(precision: str, device: torch.device) -> str:
+    """"auto" is bf16 on a GPU that supports it and fp32 otherwise."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {PRECISIONS}")
+    if precision != "auto":
+        return precision
+    return ("bf16" if device.type == "cuda" and torch.cuda.is_bf16_supported()
+            else "fp32")
+
+
+def resolve_batch_size(batch_size: int | None, n: float) -> int:
+    """With batch_size None, 8,192 (as in Chasalow, Dasanaike and Imai 2026)
+    if an epoch of n draws then has at least MIN_STEPS minibatches, and
+    otherwise the largest power of two, at least 64, that gives MIN_STEPS."""
+    if batch_size is not None:
+        return int(batch_size)
+    b = 8192
+    while b > 64 and n / b < MIN_STEPS:
+        b //= 2
+    return b
+
+
+@contextlib.contextmanager
+def _precision(precision: str, device: torch.device) -> Iterator[None]:
+    """Arithmetic of the list models: "fp32", "tf32" (TF32 matrix products)
+    or "bf16" (bfloat16 autocast). On the CPU, always fp32."""
+    precision = resolve_precision(precision, device)
+    if device.type != "cuda":
+        if precision != "fp32":
+            warnings.warn(f"precision='{precision}' applies only on a GPU; "
+                          f"using fp32.", stacklevel=3)
+        yield
+        return
+    mm = torch.backends.cuda.matmul
+    # torch >= 2.9 sets TF32 with fp32_precision; earlier versions with
+    # allow_tf32.
+    attr = "fp32_precision" if hasattr(mm, "fp32_precision") else "allow_tf32"
+    old = getattr(mm, attr)
+    tf32 = precision == "tf32"
+    setattr(mm, attr, ("tf32" if tf32 else "ieee")
+            if attr == "fp32_precision" else tf32)
+    try:
+        with torch.autocast("cuda", dtype=torch.bfloat16,
+                            enabled=precision == "bf16"):
+            yield
+    finally:
+        setattr(mm, attr, old)
+
+
+class ListTrainer:
+    """Training of the list models on the names `train`.
+
+    With sampling="people" (the default), each minibatch is `batch_size`
+    names drawn with replacement with probability proportional to the number
+    of people with each name, and one epoch is (number of people) /
+    `batch_size` minibatches: the fit is a fit on individual people. With
+    sampling="names", each epoch is one pass over the distinct names in
+    random order, and the loss for each name is weighted by its number of
+    people. The loss is the mean binary cross-entropy over the minibatch and
+    the lists, minimised by Adam (learning rate 1e-3, weight decay 1e-5).
+
+    With `ema`, an exponential moving average of the weights, with decay
+    min(ema, (1 + t) / (10 + t)) at step t, is kept, and the averaged weights
+    are used for the held-out loss and the scores.
+
+    Args:
+        X: (n_names, D) embeddings, a float tensor on the training device.
+        Y: (n_names, L) 0/1 list membership, a tensor on the same device.
+        W: (n_names,) number of people with each name, a float tensor.
+        train: indices of the training names.
+        seed: seed for the weights, the minibatches and dropout.
+        batch_size: minibatch size, in names.
+        sampling: "people" or "names".
+        precision: "auto" (bf16 on a GPU that supports it, otherwise fp32),
+            "fp32", "tf32" or "bf16".
+        ema: decay of the moving average of the weights, or None.
+    """
+
+    def __init__(self, X: torch.Tensor, Y: torch.Tensor, W: torch.Tensor,
+                 train: IntArray, seed: int, batch_size: int,
+                 sampling: str = "people", precision: str = "auto",
+                 ema: float | None = None) -> None:
+        if sampling not in SAMPLINGS:
+            raise ValueError(f"sampling must be one of {SAMPLINGS}")
+        if ema is not None and not 0 < ema < 1:
+            raise ValueError("ema must be in (0, 1)")
+        self.X, self.Y, self.W = X, Y, W
+        self.device = X.device
+        self.batch = int(batch_size)
+        self.precision = resolve_precision(precision, X.device)
+        self.sampling, self.ema = sampling, ema
+        self.model = StackedLists(X.shape[1], Y.shape[1], seed).to(self.device)
+        self.gen = torch.Generator(device=self.device)
+        self.gen.manual_seed(int(seed))
+        self.model.gen = self.gen
+        self.opt = torch.optim.Adam(self.model.parameters(), 1e-3,
+                                    weight_decay=1e-5)
+        self.bce = nn.BCEWithLogitsLoss(reduction="none")
+        self.train_idx = torch.as_tensor(np.asarray(train, np.int64),
+                                         device=self.device)
+        w = W[self.train_idx].double()
+        self.cdf = torch.cumsum(w / w.sum(), 0)
+        n_people = float(w.sum())
+        self.steps = (int(np.ceil(n_people / self.batch))
+                      if sampling == "people"
+                      else int(np.ceil(len(train) / self.batch)))
+        # Layer 1 is evaluated once per distinct name in a minibatch, except
+        # in bf16, where the products are cheap enough that this does not pay.
+        self.dedup = sampling == "people" and precision != "bf16"
+        self.t = 0
+        self.shadow = ([p.detach().clone() for p in self.model.parameters()]
+                       if ema is not None else None)
+
+    def _batches(self) -> Iterator[tuple[torch.Tensor, torch.Tensor | None]]:
+        n = len(self.train_idx)
+        if self.sampling == "people":
+            for _ in range(self.steps):
+                u = torch.rand(self.batch, dtype=torch.float64,
+                               device=self.device, generator=self.gen)
+                pos = torch.searchsorted(self.cdf, u).clamp_max_(n - 1)
+                yield self.train_idx[pos], None
+        else:
+            perm = self.train_idx[torch.randperm(n, device=self.device,
+                                                 generator=self.gen)]
+            for s in range(0, n, self.batch):
+                i = perm[s:s + self.batch]
+                yield i, self.W[i].float()
+
+    def epoch(self) -> None:
+        """One epoch of training."""
+        m = self.model
+        m.train()
+        params = list(m.parameters())
+        with _precision(self.precision, self.device):
+            for i, w in self._batches():
+                if self.dedup:
+                    uq, inv = torch.unique(i, return_inverse=True)
+                    out = m(self.X[uq].float(), inv)
+                else:
+                    out = m(self.X[i].float())
+                loss = self.bce(out.float(), self.Y[i].float())
+                loss = (loss * w[:, None]).mean() if w is not None \
+                    else loss.mean()
+                self.opt.zero_grad(set_to_none=True)
                 loss.backward()
-                opt.step()
+                self.opt.step()
+                if self.shadow is not None:
+                    self.t += 1
+                    d = min(self.ema, (1 + self.t) / (10 + self.t))
+                    with torch.no_grad():
+                        for e, p in zip(self.shadow, params):
+                            e.lerp_(p.detach(), 1 - d)
 
-    def predict(self, X: torch.Tensor,
-                idx: IntArray) -> npt.NDArray[np.float32]:
-        """Predicted probability of membership in each list for names `idx`."""
-        out = np.zeros((len(idx), len(self.nets)), np.float32)
-        for net in self.nets:
-            net.eval()
+    @contextlib.contextmanager
+    def _eval_weights(self) -> Iterator[None]:
+        """The averaged weights (with `ema`) or the current weights, with
+        dropout off."""
+        m = self.model
+        m.eval()
+        if self.shadow is None:
+            yield
+            return
+        params = list(m.parameters())
+        saved = [p.detach().clone() for p in params]
         with torch.no_grad():
-            for start in range(0, len(idx), 16384):
-                j = torch.as_tensor(idx[start:start + 16384],
-                                    device=self.device)
-                out[start:start + len(j)] = (
-                    torch.sigmoid(self._logits(X, j)).cpu().numpy())
-        return out
+            for p, e in zip(params, self.shadow):
+                p.copy_(e)
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for p, s in zip(params, saved):
+                    p.copy_(s)
 
-    def heldout_bce(self, X: torch.Tensor, Y: torch.Tensor,
-                    W: torch.Tensor, idx: IntArray) -> float:
+    def finalize(self) -> None:
+        """Replace the weights by their moving average (with `ema`)."""
+        if self.shadow is not None:
+            with torch.no_grad():
+                for p, e in zip(self.model.parameters(), self.shadow):
+                    p.copy_(e)
+            self.shadow = None
+        self.model.eval()
+
+    def heldout_bce(self, idx: IntArray) -> float:
         """People-weighted binary cross-entropy on the names `idx`."""
-        num = 0.0
-        den = 0.0
-        for net in self.nets:
-            net.eval()
-        with torch.no_grad():
-            for start in range(0, len(idx), 16384):
-                j = torch.as_tensor(idx[start:start + 16384],
-                                    device=self.device)
-                w = W[j]
-                loss = self.bce(self._logits(X, j), Y[j]).mean(1)
-                num += float((loss * w).sum())
+        num = den = 0.0
+        with torch.no_grad(), self._eval_weights(), \
+                _precision(self.precision, self.device):
+            for s in range(0, len(idx), 16384):
+                j = torch.as_tensor(idx[s:s + 16384], device=self.device)
+                loss = self.bce(self.model(self.X[j].float()).float(),
+                                self.Y[j].float()).mean(1)
+                w = self.W[j].double()
+                num += float((loss.double() * w).sum())
                 den += float(w.sum())
         return num / max(den, 1e-12)
+
+    def predict(self, idx: IntArray) -> npt.NDArray[np.float32]:
+        """Predicted probability of membership in each list for names `idx`."""
+        out = np.zeros((len(idx), self.Y.shape[1]), np.float32)
+        with torch.no_grad(), self._eval_weights(), \
+                _precision(self.precision, self.device):
+            for s in range(0, len(idx), 16384):
+                j = torch.as_tensor(idx[s:s + 16384], device=self.device)
+                out[s:s + len(j)] = torch.sigmoid(
+                    self.model(self.X[j].float()).float()).cpu().numpy()
+        return out
+
+
+def _tensors(emb: npt.ArrayLike, onmat: npt.ArrayLike, counts: npt.ArrayLike,
+             device: torch.device) -> tuple[torch.Tensor, ...]:
+    """Embeddings (float16 kept as float16), 0/1 lists as uint8 and counts."""
+    emb = np.asarray(emb)
+    if emb.dtype != np.float16:
+        emb = emb.astype(np.float32, copy=False)
+    X = torch.as_tensor(np.ascontiguousarray(emb), device=device)
+    Y = torch.as_tensor(np.ascontiguousarray(np.asarray(onmat) > 0, np.uint8),
+                        device=device)
+    W = torch.as_tensor(np.maximum(np.asarray(counts, np.float64), 1e-4),
+                        device=device)
+    return X, Y, W
+
+
+def _select_epochs(trainers: list[ListTrainer], valid: list[IntArray],
+                   max_epochs: int, patience: int | None
+                   ) -> tuple[int, list[float]]:
+    """Train the cross-validation models epoch by epoch; the selected number
+    of epochs minimises the mean held-out loss. Training stops after
+    `patience` epochs without improvement (None: never), or at max_epochs."""
+    curve: list[float] = []
+    best_loss, best = np.inf, 1
+    for epoch in range(1, int(max_epochs) + 1):
+        losses = []
+        for tr, va in zip(trainers, valid):
+            tr.epoch()
+            losses.append(tr.heldout_bce(va))
+        curve.append(float(np.mean(losses)))
+        if curve[-1] < best_loss:
+            best_loss, best = curve[-1], epoch
+        elif patience is not None and epoch - best >= patience:
+            break
+    return best, curve
+
+
+def _draws(counts: npt.ArrayLike, sampling: str, share: float) -> float:
+    """Names drawn in one epoch of training on `share` of the names."""
+    n = float(np.sum(counts)) if sampling == "people" else float(len(counts))
+    return n * share
+
+
+def _check_steps(draws: float, batch_size: int) -> None:
+    steps = draws / batch_size
+    if steps < MIN_STEPS:
+        warnings.warn(
+            f"With batch_size={batch_size}, an epoch of the list models is "
+            f"only about {max(1, int(steps))} minibatches. For small files, "
+            f"reduce the batch size (for example to 512) or raise the number "
+            f"of epochs.", stacklevel=3)
 
 
 def list_scores_oof(
         emb: npt.ArrayLike, onmat: npt.ArrayLike, counts: npt.ArrayLike,
-        J: int = 5, max_epochs: int = 100, patience: int = 5,
-        batch_size: int = 512, seed: int = 42, fold_seed: int = 2026,
-        verbose: bool = True,
+        J: int = 5, max_epochs: int = 3, patience: int | None = None,
+        batch_size: int | None = None, seed: int = 42, fold_seed: int = 2026,
+        verbose: bool = True, epochs: int | None = None,
+        sampling: str = "people", precision: str = "auto",
+        ema: float | None = None,
 ) -> tuple[npt.NDArray[np.float32], dict[int, dict[str, Any]]]:
     """Out-of-fold list scores for the distinct names.
 
     Each name is scored by a model that was trained without the fold that
-    contains the name. For each fold k, the number of epochs is selected by
-    cross-validation on the other J - 1 folds. A model is trained with each of
-    those folds held out, and the selected number of epochs is the one with the
-    lowest mean held-out loss. Training is stopped when that loss has not
-    improved for `patience` epochs, or at `max_epochs`. A model is then
-    trained on all folds except k for the selected number of epochs, and this
-    model is used to score the names in fold k.
+    contains the name. For each fold k, unless `epochs` is given, the number
+    of epochs is selected by cross-validation on the other J - 1 folds: a
+    model (seed + 10k + j) is trained with each of those folds j held out,
+    and the selected number of epochs, from 1 to `max_epochs`, is the one with
+    the lowest mean people-weighted held-out loss. A model (seed + k) is then
+    trained on all folds except k for that number of epochs, and it scores
+    the names in fold k. With the defaults, this is the procedure of
+    Chasalow, Dasanaike and Imai (2026).
 
     Args:
         emb: (n_names, D) name embeddings.
         onmat: (n_names, L) 0/1 list membership of each name.
-        counts: (n_names,) number of people with each name. The loss is
-            weighted by these counts in order for the fit to be equivalent to a
-            fit on individual people.
+        counts: (n_names,) number of people with each name.
         J: number of name folds.
-        max_epochs, patience: limits on the selected number of epochs.
-        batch_size: minibatch size in distinct names.
-        seed: seed for the network weights and minibatch order.
+        max_epochs: largest number of epochs considered.
+        patience: stop the cross-validation after this many epochs without
+            improvement (None: train all max_epochs).
+        batch_size: minibatch size, in names. None: 8,192, or less for
+            small files (resolve_batch_size()).
+        seed: seed for the network weights, minibatches and dropout.
         fold_seed: seed for the name folds.
         verbose: print progress.
+        epochs: a fixed number of epochs, in place of the cross-validation.
+        sampling, precision, ema: see ListTrainer.
 
     Returns:
         (scores, info): scores is an (n_names, L) array of P(L_l = 1 | name).
@@ -216,56 +464,39 @@ def list_scores_oof(
         held-out loss for that fold.
     """
     device = _device()
-    X = torch.as_tensor(np.ascontiguousarray(emb, np.float32), device=device)
-    Y = torch.as_tensor(np.ascontiguousarray(onmat, np.float32),
-                        device=device)
-    W = torch.as_tensor(np.maximum(np.asarray(counts, np.float32), 1e-4),
-                        device=device)
+    X, Y, W = _tensors(emb, onmat, counts, device)
     fold = name_folds(counts, J, fold_seed)
-    input_dim, n_lists = X.shape[1], Y.shape[1]
-    scores = np.full((len(fold), n_lists), np.nan, np.float32)
+    scores = np.full((len(fold), Y.shape[1]), np.nan, np.float32)
     info: dict[int, dict[str, Any]] = {}
+    draws = _draws(counts, sampling, (J - 1) / J)
+    batch_size = resolve_batch_size(batch_size, draws)
+    _check_steps(draws, batch_size)
+    _log(verbose, f"  list models: batch size {batch_size}, precision "
+                  f"{resolve_precision(precision, device)}")
+    kw = dict(batch_size=batch_size, sampling=sampling, precision=precision,
+              ema=ema)
 
     for k in range(J):
-        inner: list[dict[str, Any]] = []
-        for j in range(J):
-            if j == k:
-                continue
-            s = seed + 10 * k + j
-            inner.append(dict(
-                model=PerListModel(input_dim, n_lists, s, device),
-                rng=np.random.RandomState(s),
-                train=np.flatnonzero((fold != k) & (fold != j)),
-                valid=np.flatnonzero(fold == j),
-            ))
-        curve: list[float] = []
-        best_loss = np.inf
-        best_epochs = 0
-        for epoch in range(1, max_epochs + 1):
-            losses = []
-            for m in inner:
-                m["model"].train_epoch(X, Y, W, m["train"], m["rng"],
-                                       batch_size)
-                losses.append(m["model"].heldout_bce(X, Y, W, m["valid"]))
-            curve.append(float(np.mean(losses)))
-            if curve[-1] < best_loss:
-                best_loss = curve[-1]
-                best_epochs = epoch
-            elif epoch - best_epochs >= patience:
-                break
-        del inner
-
-        train = np.flatnonzero(fold != k)
+        if epochs is None:
+            inner = [j for j in range(J) if j != k]
+            trainers = [ListTrainer(
+                X, Y, W, np.flatnonzero((fold != k) & (fold != j)),
+                seed + 10 * k + j, **kw) for j in inner]
+            best, curve = _select_epochs(
+                trainers, [np.flatnonzero(fold == j) for j in inner],
+                max_epochs, patience)
+            del trainers
+        else:
+            best, curve = int(epochs), []
+        tr = ListTrainer(X, Y, W, np.flatnonzero(fold != k), seed + k, **kw)
+        for _ in range(best):
+            tr.epoch()
+        tr.finalize()
         test = np.flatnonzero(fold == k)
-        model = PerListModel(input_dim, n_lists, seed + k, device)
-        rng = np.random.RandomState(seed + k)
-        for _ in range(best_epochs):
-            model.train_epoch(X, Y, W, train, rng, batch_size)
-        scores[test] = model.predict(X, test)
-        info[k] = dict(selected_epochs=best_epochs, inner_mean_bce=curve)
-        _log(verbose, f"  list scores: fold {k + 1} of {J}, "
-                      f"{best_epochs} epochs")
-        del model
+        scores[test] = tr.predict(test)
+        info[k] = dict(selected_epochs=best, inner_mean_bce=curve)
+        _log(verbose, f"  list scores: fold {k + 1} of {J}, {best} epochs")
+        del tr
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -273,7 +504,7 @@ def list_scores_oof(
     return scores, info
 
 
-def list_model_state(model: PerListModel, groups: Sequence[str],
+def list_model_state(model: StackedLists, groups: Sequence[str],
                      embedding: str = "intfloat/multilingual-e5-large",
                      ) -> dict[str, Any]:
     """The networks of `model` in the format read by pretrained_scores().
@@ -282,12 +513,12 @@ def list_model_state(model: PerListModel, groups: Sequence[str],
     b1 (L, 256), W2 (L, 256, 128), b2 (L, 128), W3 (L, 128) and b3 (L), in
     half precision, with the list names in `groups`.
     """
-    lin = [[m for m in net if isinstance(m, nn.Linear)] for net in model.nets]
-    stack = lambda f: torch.stack([f(l) for l in lin]).detach().half().cpu()
+    L, h1 = model.L, model.h1
+    f = lambda t: t.detach().contiguous().half().cpu()
     state = dict(
-        W1=stack(lambda l: l[0].weight.T), b1=stack(lambda l: l[0].bias),
-        W2=stack(lambda l: l[1].weight.T), b2=stack(lambda l: l[1].bias),
-        W3=stack(lambda l: l[2].weight[0]), b3=stack(lambda l: l[2].bias[0]))
+        W1=f(model.W1.view(-1, L, h1).permute(1, 0, 2)),
+        b1=f(model.b1.view(L, h1)), W2=f(model.W2), b2=f(model.b2),
+        W3=f(model.W3[..., 0]), b3=f(model.b3[:, 0]))
     return dict(state=state, groups=[str(g) for g in groups],
                 embedding=embedding,
                 normalisation="upper case, internal spaces collapsed")
@@ -315,11 +546,13 @@ def fit_list_model(emb: npt.ArrayLike, onmat: npt.ArrayLike,
                    counts: npt.ArrayLike, groups: Sequence[str],
                    path: str | None = None,
                    epochs: int | None = None, J: int = 5,
-                   max_epochs: int = 100, patience: int = 100,
-                   batch_size: int = 64, seed: int = 42,
+                   max_epochs: int = 100, patience: int | None = 100,
+                   batch_size: int | None = None, seed: int = 42,
                    fold_seed: int = 2026,
                    embedding: str = "intfloat/multilingual-e5-large",
-                   verbose: bool = True) -> dict[str, Any]:
+                   verbose: bool = True, sampling: str = "people",
+                   precision: str = "auto",
+                   ema: float | None = None) -> dict[str, Any]:
     """Fit the list models on all names and save them for pretrained_scores().
 
     With `epochs` None, the number of epochs minimizes the mean held-out loss
@@ -328,48 +561,111 @@ def fit_list_model(emb: npt.ArrayLike, onmat: npt.ArrayLike,
     for that number of epochs. To fit on the lists alone, pass the union of the
     lists as the names, with a count of one for each.
 
+    Args:
+        batch_size: minibatch size, in names (None: resolve_batch_size()).
+        sampling, precision, ema: see ListTrainer.
+
     Returns:
         dict with the number of epochs and the cross-validation curve.
     """
     device = _device()
-    X = torch.as_tensor(np.ascontiguousarray(emb, np.float32), device=device)
-    Y = torch.as_tensor(np.ascontiguousarray(onmat, np.float32),
-                        device=device)
-    W = torch.as_tensor(np.maximum(np.asarray(counts, np.float32), 1e-4),
-                        device=device)
-    input_dim, n_lists = X.shape[1], Y.shape[1]
+    X, Y, W = _tensors(emb, onmat, counts, device)
+    n_lists = Y.shape[1]
+    batch_size = resolve_batch_size(batch_size, _draws(counts, sampling, 1.0))
+    kw = dict(batch_size=batch_size, sampling=sampling, precision=precision,
+              ema=ema)
     curve: list[float] = []
     if epochs is None:
         fold = name_folds(counts, J, fold_seed)
-        cv: list[dict[str, Any]] = [
-            dict(model=PerListModel(input_dim, n_lists, seed + j, device),
-                 rng=np.random.RandomState(seed + j),
-                 train=np.flatnonzero(fold != j),
-                 valid=np.flatnonzero(fold == j)) for j in range(J)]
-        best_loss, epochs = np.inf, 1
-        for epoch in range(1, max_epochs + 1):
-            losses = []
-            for m in cv:
-                m["model"].train_epoch(X, Y, W, m["train"], m["rng"],
-                                       batch_size)
-                losses.append(m["model"].heldout_bce(X, Y, W, m["valid"]))
-            curve.append(float(np.mean(losses)))
-            if curve[-1] < best_loss:
-                best_loss, epochs = curve[-1], epoch
-            elif epoch - epochs >= patience:
-                break
-        del cv
-    model = PerListModel(input_dim, n_lists, seed, device)
-    rng = np.random.RandomState(seed)
-    allnames = np.arange(len(X))
+        trainers = [ListTrainer(X, Y, W, np.flatnonzero(fold != j), seed + j,
+                                **kw) for j in range(J)]
+        epochs, curve = _select_epochs(
+            trainers, [np.flatnonzero(fold == j) for j in range(J)],
+            max_epochs, patience)
+        del trainers
+    tr = ListTrainer(X, Y, W, np.arange(len(X)), seed, **kw)
     for _ in range(int(epochs)):
-        model.train_epoch(X, Y, W, allnames, rng, batch_size)
-    state = list_model_state(model, groups, embedding)
+        tr.epoch()
+    tr.finalize()
+    state = list_model_state(tr.model, groups, embedding)
+    state["epochs"] = int(epochs)  # read back by add_list_models()
     if path is not None:
         torch.save(state, path)
         _log(verbose, f"  saved list models ({n_lists} lists, {epochs} "
                       f"epochs) to {path}")
     return dict(epochs=int(epochs), cv_curve=curve, state=state)
+
+
+def add_list_models(path: str, emb: npt.ArrayLike, onmat: npt.ArrayLike,
+                    counts: npt.ArrayLike, groups: Sequence[str],
+                    out: str | None = None, field: str | None = None,
+                    epochs: int | None = None,
+                    batch_size: int | None = None, seed: int = 42,
+                    sampling: str = "people", precision: str = "auto",
+                    ema: float | None = None,
+                    verbose: bool = True) -> dict[str, Any]:
+    """Add networks for new lists to saved list models.
+
+    The network of each list shares no parameters with the others, so the
+    networks of the new lists are trained alone, on the names `emb` with the
+    people `counts`, and appended to the saved networks, which are unchanged.
+    For a model fit with lbisg(), pass the names of the people in the data;
+    for a model fit on the lists alone, the union of all the lists, old and
+    new, with a count of one each.
+
+    Args:
+        path: saved models (save_models() or fit_list_model()).
+        emb: (n_names, D) embeddings of the training names.
+        onmat: (n_names, L_new) 0/1 membership in each new list.
+        counts: (n_names,) number of people with each name.
+        groups: identifiers of the new lists.
+        out: file to write (None: overwrite `path`).
+        field: name field to extend in a file with several fields.
+        epochs: number of epochs (None: the number stored with the saved
+            models, or 2).
+        batch_size, seed, sampling, precision, ema: see fit_list_model().
+
+    Returns:
+        dict with the number of epochs and the list identifiers of the
+        extended model.
+    """
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    multi = "fields" in ck
+    if multi:
+        if field is None or field not in ck["fields"]:
+            raise ValueError(f"{path} has models for {list(ck['fields'])}; "
+                             f"name one of them as `field`.")
+        old = ck["fields"][field]
+    else:
+        old = ck
+    groups = [str(g) for g in groups]
+    dup = sorted(set(groups) & set(old["groups"]))
+    if dup:
+        raise ValueError(f"The saved models already have lists {dup}.")
+    if np.asarray(emb).shape[1] != old["state"]["W1"].shape[1]:
+        raise ValueError(f"The embeddings have {np.asarray(emb).shape[1]} "
+                         f"dimensions; the saved models expect "
+                         f"{old['state']['W1'].shape[1]}.")
+    if epochs is None:
+        epochs = int(old.get("epochs", 2))
+    res = fit_list_model(emb, onmat, counts, groups, None, epochs=epochs,
+                         batch_size=batch_size, seed=seed,
+                         embedding=old.get("embedding", ""), verbose=False,
+                         sampling=sampling, precision=precision, ema=ema)
+    new = res["state"]
+    merged = dict(old)
+    merged["state"] = {k: (torch.cat([old["state"][k], new["state"][k]])
+                           if k in new["state"] and torch.is_tensor(v) else v)
+                       for k, v in old["state"].items()}
+    merged["groups"] = list(old["groups"]) + groups
+    if multi:
+        ck["fields"][field] = merged
+    else:
+        ck = merged
+    torch.save(ck, out or path)
+    _log(verbose, f"  added {len(groups)} list models ({epochs} epochs) to "
+                  f"{out or path}")
+    return dict(epochs=int(epochs), groups=merged["groups"])
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +678,7 @@ def logodds(F: npt.ArrayLike) -> Array:
     return np.log(F) - np.log(1 - F)
 
 
-CLUSTER_METHODS = ("minibatch", "faiss", "emeans")
+CLUSTER_METHODS = ("auto", "minibatch", "faiss", "emeans")
 
 
 def _emeans_class() -> Any:
@@ -416,6 +712,20 @@ def _emeans_class() -> Any:
         "in the released faiss packages. Clone the faiss repository and set "
         "WRU_EMEANS_PATH to its `contrib` directory, or use "
         "cluster_method='faiss' or 'minibatch'.")
+
+
+def resolve_cluster_method(method: str) -> str:
+    """"auto" is e-means when it can be imported and mini-batch k-means
+    otherwise."""
+    if method not in CLUSTER_METHODS:
+        raise ValueError(f"cluster_method must be one of {CLUSTER_METHODS}")
+    if method != "auto":
+        return method
+    try:
+        _emeans_class()
+        return "emeans"
+    except ImportError:
+        return "minibatch"
 
 
 def _fit_centres(Z: Array, rows: IntArray, K: int, seed: int,
@@ -480,7 +790,9 @@ def kmeans_occupied(Z: Array, rows: npt.ArrayLike, K: int,
             "emeans" (e-means, arXiv:2611.09501, a mini-batch k-means with
             exponentially averaged cluster counts and sums and revival of
             low-value centres; requires faiss contrib/e_means, see
-            _emeans_class(), and is fast on a GPU).
+            _emeans_class(), and is fast on a GPU). "auto" is "emeans" when
+            e-means can be imported and "minibatch" otherwise (the default
+            of lbisg_field()).
 
     Returns:
         (labels, K_used): the (N,) cluster of each observation and the
@@ -489,8 +801,7 @@ def kmeans_occupied(Z: Array, rows: npt.ArrayLike, K: int,
     rows = np.asarray(rows, np.int64)
     uniq, inv = np.unique(Z, axis=0, return_inverse=True)
     inv = np.asarray(inv).ravel()
-    if method not in CLUSTER_METHODS:
-        raise ValueError(f"cluster_method must be one of {CLUSTER_METHODS}")
+    method = resolve_cluster_method(method)
     centers = _fit_centres(Z, rows, K, seed, method)
     labels_u = pairwise_distances_argmin(uniq, centers)
     while True:
@@ -577,7 +888,7 @@ def split_units(n_geo: int, frac: float = 0.2, seed: int = 0) -> IntArray:
 def fold_term(Z: Array, geo: IntArray, M: Array, w: Array, n_geo: int,
               K: int, j: int, fold: IntArray,
               seed: int = 0,
-              cluster_method: str = "minibatch") -> tuple[float, int]:
+              cluster_method: str = "auto") -> tuple[float, int]:
     """Sum of the log ratios in Q(K) over the units with fold == j.
 
     The clusters and P(B = b | R = r) are fit on the units with fold != j.
@@ -600,7 +911,7 @@ def select_K(F: npt.ArrayLike, geo: npt.ArrayLike, prior: npt.ArrayLike,
              grid: Sequence[int] | None = None, J: int = 5, seed: int = 0,
              extend: bool = True, verbose: bool = True,
              method: str = "split", val_frac: float = 0.2,
-             split_seed: int = 0, cluster_method: str = "minibatch",
+             split_seed: int = 0, cluster_method: str = "auto",
              ) -> tuple[int, list[tuple[int, float]]]:
     """Determine the number of clusters K by maximizing the criterion Q(K).
 
@@ -691,7 +1002,7 @@ def select_shrink(F: npt.ArrayLike, geo: npt.ArrayLike,
                   grid: Sequence[float] | None = None, J: int = 5,
                   seed: int = 0, verbose: bool = True,
                   method: str = "split", val_frac: float = 0.2,
-                  split_seed: int = 0, cluster_method: str = "minibatch",
+                  split_seed: int = 0, cluster_method: str = "auto",
                   ) -> tuple[float, list[tuple[float, float]]]:
     """Choose the shrinkage weight of shrink_pi() by the held-out Q.
 
@@ -742,7 +1053,7 @@ def select_shrink(F: npt.ArrayLike, geo: npt.ArrayLike,
 
 def fit_posterior(
         F: npt.ArrayLike, geo: npt.ArrayLike, prior: npt.ArrayLike, K: int,
-        seed: int = 0, shrink: float = 0.0, cluster_method: str = "minibatch",
+        seed: int = 0, shrink: float = 0.0, cluster_method: str = "auto",
 ) -> tuple[Array, IntArray, int, Array]:
     """lBISG posterior for all observations.
 
@@ -773,8 +1084,9 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
                 onmat_unique: npt.ArrayLike, geo: npt.ArrayLike,
                 prior: npt.ArrayLike, K: int | None = None,
                 grid: Sequence[int] | None = None, n_folds: int = 5,
-                geo_folds_J: int = 5, max_epochs: int = 100,
-                patience: int = 5, batch_size: int = 512, seed: int = 42,
+                geo_folds_J: int = 5, max_epochs: int = 3,
+                patience: int | None = None,
+                batch_size: int | None = None, seed: int = 42,
                 verbose: bool = True, k_method: str = "split",
                 val_frac: float = 0.2,
                 split_seed: int = 0, keep_model: bool = False,
@@ -782,7 +1094,9 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
                 embedding: str = "intfloat/multilingual-e5-large",
                 shrink: float | str = 0.0,
                 shrink_grid: Sequence[float] | None = None,
-                cluster_method: str = "minibatch",
+                cluster_method: str = "auto",
+                epochs: int | None = None, sampling: str = "people",
+                precision: str = "auto", ema: float | None = None,
                 ) -> dict[str, Any]:
     """lBISG for one name field.
 
@@ -801,7 +1115,8 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
         n_folds: number of name folds for the list scores.
         geo_folds_J: number of geographic folds when
             k_method="crossfit".
-        max_epochs, patience, batch_size, seed: see list_scores_oof().
+        max_epochs, patience, batch_size, seed, epochs, sampling,
+            precision, ema: see list_scores_oof().
         verbose: print progress.
         k_method, val_frac, split_seed: see select_K() (method, val_frac,
             split_seed).
@@ -828,16 +1143,22 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
     scores, info = list_scores_oof(
         emb_unique[used], np.asarray(onmat_unique)[used],
         counts[used], J=int(n_folds), max_epochs=int(max_epochs),
-        patience=int(patience), batch_size=int(batch_size), seed=int(seed),
-        verbose=verbose)
+        patience=None if patience is None else int(patience),
+        batch_size=None if batch_size is None else int(batch_size),
+        seed=int(seed), verbose=verbose,
+        epochs=None if epochs is None else int(epochs), sampling=sampling,
+        precision=precision, ema=None if ema is None else float(ema))
     state = None
     if keep_model:
         ep = max(1, int(round(np.mean([info[k]["selected_epochs"]
                                        for k in info]))))
         state = fit_list_model(
             emb_unique[used], np.asarray(onmat_unique)[used], counts[used],
-            groups or [], None, epochs=ep, batch_size=int(batch_size),
-            seed=int(seed), embedding=embedding, verbose=verbose)["state"]
+            groups or [], None, epochs=ep,
+            batch_size=None if batch_size is None else int(batch_size),
+            seed=int(seed), embedding=embedding, verbose=verbose,
+            sampling=sampling, precision=precision,
+            ema=None if ema is None else float(ema))["state"]
     res = lbisg_field_scores(scores[remap[idx]], geo, prior, K=K, grid=grid,
                              geo_folds_J=geo_folds_J, verbose=verbose,
                              k_method=k_method, val_frac=val_frac,
@@ -856,7 +1177,7 @@ def lbisg_field_scores(F: npt.ArrayLike, geo: npt.ArrayLike,
                        k_method: str = "split", val_frac: float = 0.2,
                        split_seed: int = 0, shrink: float | str = 0.0,
                        shrink_grid: Sequence[float] | None = None,
-                       cluster_method: str = "minibatch",
+                       cluster_method: str = "auto",
                        ) -> dict[str, Any]:
     """lBISG for one name field from given list scores.
 
@@ -876,6 +1197,8 @@ def lbisg_field_scores(F: npt.ArrayLike, geo: npt.ArrayLike,
     """
     F = np.asarray(F, float)
     geo = np.asarray(geo, np.int64)
+    cluster_method = resolve_cluster_method(cluster_method)
+    _log(verbose, f"  clustering with {cluster_method}")
     curve: list[tuple[int, float]] | None = None
     if K is None:
         K, curve = select_K(F, geo, prior, grid=grid, J=int(geo_folds_J),
@@ -899,7 +1222,8 @@ def lbisg_field_scores(F: npt.ArrayLike, geo: npt.ArrayLike,
     post, _, K_used, _ = fit_posterior(F, geo, prior, int(K), shrink=shrink,
                                        cluster_method=cluster_method)
     return dict(posterior=post, K=int(K), K_used=int(K_used), Q=curve,
-                shrink=shrink, Q_shrink=shrink_curve, scores=F)
+                shrink=shrink, Q_shrink=shrink_curve, scores=F,
+                cluster_method=cluster_method)
 
 
 def pretrained_scores(emb_unique: npt.ArrayLike, path: str,

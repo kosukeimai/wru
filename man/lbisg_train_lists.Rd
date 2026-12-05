@@ -9,9 +9,11 @@ lbisg_train_lists(
   file,
   max.epochs = 100,
   patience = 100,
-  batch.size = 64,
+  batch.size = NULL,
   n.folds = 5,
   seed = 42,
+  precision = c("auto", "fp32", "tf32", "bf16"),
+  ema = NULL,
   embedding.model = "intfloat/multilingual-e5-large",
   verbose = TRUE
 )
@@ -26,11 +28,14 @@ At least two lists are needed.}
 cross-validation models stops once the mean held-out loss has not
 improved for \code{patience} epochs, or at \code{max.epochs}.}
 
-\item{batch.size}{Minibatch size, in names.}
+\item{batch.size}{Minibatch size, in names (\code{NULL}: as in
+\code{\link{lbisg_control}}).}
 
 \item{n.folds}{Number of folds of names for choosing the number of epochs.}
 
 \item{seed}{Random seed.}
+
+\item{precision, ema}{As in \code{\link{lbisg_control}}.}
 
 \item{embedding.model}{Sentence-transformer for the name embeddings; use
 the same model when the file is used in \code{\link{lbisg}}.}

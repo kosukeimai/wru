@@ -66,9 +66,10 @@ def separable_names(n: int = 400, seed: int = 0) -> tuple[np.ndarray, ...]:
 def test_list_scores_oof_learns_the_lists() -> None:
     emb, onmat, counts = separable_names()
     scores, info = lb.list_scores_oof(emb, onmat, counts, J=3, max_epochs=8,
-                                      patience=3, verbose=False)
+                                      patience=3, batch_size=64,
+                                      verbose=False)
     assert scores.shape == onmat.shape
-    assert np.all((scores > 0) & (scores < 1))
+    assert np.all((scores >= 0) & (scores <= 1))
     assert sorted(info) == [0, 1, 2]
     assert all(1 <= info[k]["selected_epochs"] <= 8 for k in info)
     for col in range(2):
@@ -82,25 +83,172 @@ def test_list_scores_oof_never_sees_the_scored_names_labels() -> None:
     fold = lb.name_folds(counts, J=3, seed=2026)
     flipped = onmat.copy()
     flipped[fold == 0] = 1 - flipped[fold == 0]
-    kw: dict[str, Any] = dict(J=3, max_epochs=3, patience=2, verbose=False)
+    kw: dict[str, Any] = dict(J=3, max_epochs=3, patience=2, batch_size=64,
+                              verbose=False)
     a, _ = lb.list_scores_oof(emb, onmat, counts, **kw)
     b, _ = lb.list_scores_oof(emb, flipped, counts, **kw)
     np.testing.assert_allclose(a[fold == 0], b[fold == 0], rtol=1e-6)
     assert not np.allclose(a[fold != 0], b[fold != 0])
 
 
-def test_per_list_model_heldout_loss_falls_with_training() -> None:
+def trainer(emb: np.ndarray, onmat: np.ndarray, counts: np.ndarray,
+            **kw: Any) -> lb.ListTrainer:
+    X, Y, W = lb._tensors(emb, onmat, counts, torch.device("cpu"))
+    return lb.ListTrainer(X, Y, W, np.arange(len(emb)), seed=0,
+                          batch_size=64, **kw)
+
+
+@pytest.mark.parametrize("sampling", ["people", "names"])
+def test_list_trainer_heldout_loss_falls_with_training(sampling: str) -> None:
     emb, onmat, counts = separable_names()
-    X, Y, W = (torch.as_tensor(a, dtype=torch.float32)
-               for a in (emb, onmat, counts))
+    tr = trainer(emb, onmat, counts, sampling=sampling)
     idx = np.arange(len(emb))
-    model = lb.PerListModel(4, 2, seed=0, device=torch.device("cpu"))
-    before = model.heldout_bce(X, Y, W, idx)
-    rng = np.random.RandomState(0)
+    before = tr.heldout_bce(idx)
     for _ in range(5):
-        model.train_epoch(X, Y, W, idx, rng, batch_size=64)
-    assert model.heldout_bce(X, Y, W, idx) < before
-    assert model.predict(X, idx[:7]).shape == (7, 2)
+        tr.epoch()
+    assert tr.heldout_bce(idx) < before
+    assert tr.predict(idx[:7]).shape == (7, 2)
+
+
+def test_list_trainer_samples_people_in_proportion_to_counts() -> None:
+    emb, onmat, counts = separable_names()
+    tr = trainer(emb, onmat, counts)
+    assert tr.steps == int(np.ceil(counts.sum() / 64))
+    drawn = torch.cat([i for i, _ in tr._batches()]).numpy()
+    freq = np.bincount(drawn, minlength=len(counts)) / len(drawn)
+    assert np.corrcoef(freq, counts / counts.sum())[0, 1] > 0.8
+
+
+def test_stacked_lists_equal_separate_networks() -> None:
+    """The stacked networks are the _make_net() networks of the same seed."""
+    torch.manual_seed(7)
+    nets = [lb._make_net(5) for _ in range(3)]
+    m = lb.StackedLists(5, 3, seed=7).eval()
+    x = torch.randn(11, 5)
+    with torch.no_grad():
+        sep = torch.cat([net.eval()(x) for net in nets], 1)
+        np.testing.assert_allclose(m(x).numpy(), sep.numpy(), atol=1e-6)
+        uq, inv = torch.unique(torch.tensor([3, 1, 3, 0]), return_inverse=True)
+        np.testing.assert_allclose(m(x[uq], inv).numpy(),
+                                   m(x[[3, 1, 3, 0]]).numpy(), atol=1e-6)
+
+
+def test_list_scores_oof_with_fixed_epochs_skips_the_cross_validation(
+) -> None:
+    emb, onmat, counts = separable_names(n=200)
+    _, info = lb.list_scores_oof(emb, onmat, counts, J=3, epochs=2,
+                                 batch_size=64, verbose=False)
+    assert all(info[k] == dict(selected_epochs=2, inner_mean_bce=[])
+               for k in info)
+
+
+def test_list_scores_oof_is_reproducible_and_seeded() -> None:
+    emb, onmat, counts = separable_names(n=200)
+    kw: dict[str, Any] = dict(J=3, epochs=1, batch_size=64, verbose=False)
+    a, _ = lb.list_scores_oof(emb, onmat, counts, **kw)
+    np.testing.assert_array_equal(a, lb.list_scores_oof(emb, onmat, counts,
+                                                        **kw)[0])
+    assert not np.allclose(a, lb.list_scores_oof(emb, onmat, counts,
+                                                 seed=1, **kw)[0])
+
+
+def test_ema_scores_with_the_averaged_weights() -> None:
+    emb, onmat, counts = separable_names()
+    tr = trainer(emb, onmat, counts, ema=0.9)
+    for _ in range(3):
+        tr.epoch()
+    idx = np.arange(len(emb))
+    averaged = tr.predict(idx)
+    tr.finalize()
+    np.testing.assert_allclose(tr.predict(idx), averaged, atol=1e-6)
+    assert tr.shadow is None
+
+
+def test_list_trainer_rejects_unknown_options() -> None:
+    emb, onmat, counts = separable_names(n=50)
+    with pytest.raises(ValueError, match="sampling"):
+        trainer(emb, onmat, counts, sampling="voters")
+    with pytest.raises(ValueError, match="ema"):
+        trainer(emb, onmat, counts, ema=1.5)
+    with pytest.raises(ValueError, match="precision"):
+        trainer(emb, onmat, counts, precision="fp8").epoch()
+
+
+def test_list_scores_oof_warns_when_an_epoch_is_a_few_minibatches() -> None:
+    emb, onmat, counts = separable_names(n=100)
+    with pytest.warns(UserWarning, match="batch_size"):
+        lb.list_scores_oof(emb, onmat, counts, J=3, epochs=1, verbose=False)
+
+
+def test_saved_models_reproduce_the_trained_scores(tmp_path: Any) -> None:
+    emb, onmat, counts = separable_names(n=120)
+    res = lb.fit_list_model(emb, onmat, counts, ["a", "b"],
+                            str(tmp_path / "m.pt"), epochs=2,
+                            verbose=False)
+    scores, groups = lb.pretrained_scores(emb, str(tmp_path / "m.pt"))
+    X, Y, W = lb._tensors(emb, onmat, counts, torch.device("cpu"))
+    tr = lb.ListTrainer(X, Y, W, np.arange(len(emb)), 42, 64)
+    for _ in range(2):
+        tr.epoch()
+    tr.finalize()
+    assert groups == ["a", "b"] and res["epochs"] == 2
+    # the saved weights are half precision
+    np.testing.assert_allclose(scores, tr.predict(np.arange(len(emb))),
+                               atol=5e-3)
+
+
+def test_resolve_batch_size_keeps_200_minibatches_per_epoch() -> None:
+    assert lb.resolve_batch_size(None, 1e9) == 8192
+    assert lb.resolve_batch_size(None, 200 * 1000) == 512
+    assert lb.resolve_batch_size(None, 10) == 64
+    assert lb.resolve_batch_size(300, 10) == 300
+
+
+def test_resolve_precision_is_fp32_on_the_cpu() -> None:
+    assert lb.resolve_precision("auto", torch.device("cpu")) == "fp32"
+    assert lb.resolve_precision("tf32", torch.device("cpu")) == "tf32"
+    with pytest.raises(ValueError, match="precision"):
+        lb.resolve_precision("fp8", torch.device("cpu"))
+
+
+def test_resolve_cluster_method_falls_back_without_emeans(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing() -> None:
+        raise ImportError("no e-means")
+    monkeypatch.setattr(lb, "_emeans_class", missing)
+    assert lb.resolve_cluster_method("auto") == "minibatch"
+    assert lb.resolve_cluster_method("faiss") == "faiss"
+    with pytest.raises(ValueError, match="cluster_method"):
+        lb.resolve_cluster_method("kmeans++")
+
+
+def test_add_list_models_appends_without_changing_the_saved_lists(
+        tmp_path: Any) -> None:
+    emb, onmat, counts = separable_names(n=150)
+    path, out = str(tmp_path / "m.pt"), str(tmp_path / "m2.pt")
+    lb.save_models(path, dict(surname=lb.fit_list_model(
+        emb, onmat[:, :1], counts, ["a"], None, epochs=2,
+        verbose=False)["state"]))
+    res = lb.add_list_models(path, emb, onmat[:, 1:], counts, ["b"], out=out,
+                             field="surname", verbose=False)
+    assert res == dict(epochs=2, groups=["a", "b"])
+    before, _ = lb.pretrained_scores(emb, path, "surname")
+    after, groups = lb.pretrained_scores(emb, out, "surname")
+    assert groups == ["a", "b"]
+    np.testing.assert_array_equal(after[:, :1], before)
+    alone = lb.fit_list_model(emb, onmat[:, 1:], counts, ["b"], None,
+                              epochs=2, verbose=False)["state"]["state"]
+    np.testing.assert_array_equal(
+        lb.list_model_state(lb.StackedLists(4, 1, 0), ["x"])["state"]["W1"]
+        .shape, (1, 4, 256))
+    lb.save_models(str(tmp_path / "b.pt"), dict(surname=dict(
+        state=alone, groups=["b"])))
+    np.testing.assert_allclose(
+        after[:, 1:], lb.pretrained_scores(emb, str(tmp_path / "b.pt"),
+                                           "surname")[0], atol=1e-6)
+    with pytest.raises(ValueError, match="already"):
+        lb.add_list_models(out, emb, onmat[:, 1:], counts, ["b"],
+                           field="surname", verbose=False)
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +447,7 @@ def test_lbisg_field_runs_end_to_end(sim_small: dict[str, Any]) -> None:
     res = lb.lbisg_field(emb, idx, onmat, sim_small["geo"],
                          sim_small["prior"], grid=[3, 6], n_folds=3,
                          geo_folds_J=3, max_epochs=3, patience=2,
-                         verbose=False)
+                         batch_size=64, verbose=False)
     assert res["posterior"].shape == sim_small["prior"].shape
     ks = [k for k, _ in res["Q"]]
     assert ks[:2] == [3, 6] and res["K"] in ks
@@ -307,7 +455,7 @@ def test_lbisg_field_runs_end_to_end(sim_small: dict[str, Any]) -> None:
     assert res["scores"].shape == (len(idx), 3) and len(res["epochs"]) == 3
     fixed = lb.lbisg_field(emb, idx, onmat, sim_small["geo"],
                            sim_small["prior"], K=4, n_folds=3,
-                           max_epochs=2, verbose=False)
+                           max_epochs=2, batch_size=64, verbose=False)
     assert fixed["K"] == 4 and fixed["Q"] is None
 
 

@@ -11,9 +11,13 @@ lbisg_control(
   split.seed = 0,
   geo.folds = 5,
   K.grid = NULL,
-  max.epochs = 100,
-  patience = 5,
-  batch.size = 512,
+  max.epochs = 3,
+  patience = NULL,
+  batch.size = NULL,
+  epochs = NULL,
+  sampling = c("people", "names"),
+  precision = c("auto", "fp32", "tf32", "bf16"),
+  ema = NULL,
   seed = 42,
   lambda = 0,
   gamma = 0,
@@ -23,7 +27,7 @@ lbisg_control(
   embedding.model = "intfloat/multilingual-e5-large",
   save.models = NULL,
   keep.scores = FALSE,
-  cluster.method = c("minibatch", "faiss", "emeans")
+  cluster.method = c("auto", "minibatch", "faiss", "emeans")
 )
 }
 \arguments{
@@ -50,12 +54,47 @@ fold is held out once.}
 is extended upward by a factor of 1.5. Values below the number of groups,
 or at least the number of distinct list-score vectors, are excluded.}
 
-\item{max.epochs, patience}{The number of training epochs for each list model
-is selected by cross-validation. Training is stopped when the mean held-out
-loss has not improved for \code{patience} epochs, or at
-\code{max.epochs}.}
+\item{max.epochs, patience}{Unless \code{epochs} is given, the number of
+training epochs of the list models is selected for each name fold by
+cross-validation on the other folds, from 1 to \code{max.epochs}, by the
+mean held-out loss weighted by the number of people with each name. With
+\code{patience}, the cross-validation stops once that loss has not
+improved for \code{patience} epochs.}
 
-\item{batch.size}{Minibatch size, in distinct names, for the list models.}
+\item{batch.size}{Minibatch size, in names, for the list models. The
+default of \code{NULL} uses 8,192, as in Chasalow, Dasanaike and Imai
+(2026), or, for smaller files, the largest power of two (at least 64) for
+which an epoch has at least 200 minibatches.}
+
+\item{epochs}{A fixed number of training epochs for the list models, in
+place of the cross-validation over \code{max.epochs}. The
+cross-validation is most of the cost of training; in the national voter
+file, the number of epochs it selected varied with the random seed, and 1,
+2 or 3 epochs gave list scores that differed by no more than a change of
+seed. \code{epochs = 2} is about five times faster.}
+
+\item{sampling}{How the minibatches of the list models are drawn. With
+\code{"people"} (the default), names are drawn with probability
+proportional to the number of people with each name, and an epoch is the
+number of people divided by \code{batch.size}: the fit is a fit on
+individual people. With \code{"names"}, each epoch is one pass over the
+distinct names, and the loss for each name is weighted by its number of
+people. In the national voter file, \code{"names"} gave less precise list
+scores.}
+
+\item{precision}{Arithmetic of the list models on a GPU: \code{"auto"} (the
+default) uses bfloat16 on a GPU that supports it and 32-bit floating point
+otherwise; \code{"fp32"}, \code{"tf32"} (TF32 matrix products) and
+\code{"bf16"} fix it. In the national voter file, TF32 and bfloat16 were
+two and three times faster than 32-bit floating point and changed the list
+scores by less than a change of seed. On the CPU, 32-bit floating point is
+always used.}
+
+\item{ema}{Optional decay, such as \code{0.9998}, of an exponential moving
+average of the weights of the list models; the averaged weights then
+produce the scores. With 3 epochs, averaging halved the variation of the
+list scores across seeds in the national voter file. With fewer epochs, it
+changes the scores, because the average then includes early weights.}
 
 \item{seed}{Random seed.}
 
@@ -105,8 +144,11 @@ created if it does not exist.}
 the fit (\code{fit$fields$surname$scores}, one row per person).}
 
 \item{cluster.method}{Implementation of \eqn{k}-means for the clusters of
-list scores. \code{"minibatch"} (the default) uses scikit-learn's
-mini-batch \eqn{k}-means on the CPU. \code{"faiss"} uses exact
+list scores. \code{"auto"} (the default) uses e-means when it is
+available and mini-batch \eqn{k}-means otherwise; the method used is
+reported in \code{fit$fields$surname$cluster.method}.
+\code{"minibatch"} uses scikit-learn's mini-batch \eqn{k}-means on the
+CPU. \code{"faiss"} uses exact
 \eqn{k}-means in faiss, weighted by the number of people with each vector
 of scores, on the GPU when one is available. \code{"emeans"} uses
 e-means, a mini-batch \eqn{k}-means with averaged cluster counts and

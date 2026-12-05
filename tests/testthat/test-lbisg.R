@@ -88,6 +88,23 @@ test_that("lbisg_control sets and checks the options for K and the sensitivity a
   expect_error(lbisg_control(lambda = 1), "in \\[0, 1\\)")
 })
 
+test_that("lbisg_control sets and checks the training options", {
+  ctl <- lbisg_control()
+  expect_equal(ctl$max.epochs, 3)
+  expect_null(ctl$patience)
+  expect_null(ctl$batch.size)
+  expect_null(ctl$epochs)
+  expect_null(ctl$ema)
+  expect_equal(ctl$sampling, "people")
+  expect_equal(ctl$precision, "auto")
+  expect_equal(ctl$cluster.method, "auto")
+  expect_equal(lbisg_control(epochs = 2, precision = "bf16")$epochs, 2)
+  expect_error(lbisg_control(epochs = 0), "epochs")
+  expect_error(lbisg_control(ema = 1), "ema")
+  expect_error(lbisg_control(sampling = "voters"))
+  expect_error(lbisg_control(precision = "fp8"))
+})
+
 test_that("lbisg_control checks the shrinkage weight", {
   expect_equal(lbisg_control()$shrink, 0)
   expect_equal(lbisg_control(shrink = "auto")$shrink, "auto")

@@ -209,11 +209,42 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #'   20,000. As long as \eqn{Q(K)} is largest at the top of the grid, the grid
 #'   is extended upward by a factor of 1.5. Values below the number of groups,
 #'   or at least the number of distinct list-score vectors, are excluded.
-#' @param max.epochs,patience The number of training epochs for each list model
-#'   is selected by cross-validation. Training is stopped when the mean held-out
-#'   loss has not improved for \code{patience} epochs, or at
-#'   \code{max.epochs}.
-#' @param batch.size Minibatch size, in distinct names, for the list models.
+#' @param max.epochs,patience Unless \code{epochs} is given, the number of
+#'   training epochs of the list models is selected for each name fold by
+#'   cross-validation on the other folds, from 1 to \code{max.epochs}, by the
+#'   mean held-out loss weighted by the number of people with each name. With
+#'   \code{patience}, the cross-validation stops once that loss has not
+#'   improved for \code{patience} epochs.
+#' @param batch.size Minibatch size, in names, for the list models. The
+#'   default of \code{NULL} uses 8,192, as in Chasalow, Dasanaike and Imai
+#'   (2026), or, for smaller files, the largest power of two (at least 64) for
+#'   which an epoch has at least 200 minibatches.
+#' @param epochs A fixed number of training epochs for the list models, in
+#'   place of the cross-validation over \code{max.epochs}. The
+#'   cross-validation is most of the cost of training; in the national voter
+#'   file, the number of epochs it selected varied with the random seed, and 1,
+#'   2 or 3 epochs gave list scores that differed by no more than a change of
+#'   seed. \code{epochs = 2} is about five times faster.
+#' @param sampling How the minibatches of the list models are drawn. With
+#'   \code{"people"} (the default), names are drawn with probability
+#'   proportional to the number of people with each name, and an epoch is the
+#'   number of people divided by \code{batch.size}: the fit is a fit on
+#'   individual people. With \code{"names"}, each epoch is one pass over the
+#'   distinct names, and the loss for each name is weighted by its number of
+#'   people. In the national voter file, \code{"names"} gave less precise list
+#'   scores.
+#' @param precision Arithmetic of the list models on a GPU: \code{"auto"} (the
+#'   default) uses bfloat16 on a GPU that supports it and 32-bit floating point
+#'   otherwise; \code{"fp32"}, \code{"tf32"} (TF32 matrix products) and
+#'   \code{"bf16"} fix it. In the national voter file, TF32 and bfloat16 were
+#'   two and three times faster than 32-bit floating point and changed the list
+#'   scores by less than a change of seed. On the CPU, 32-bit floating point is
+#'   always used.
+#' @param ema Optional decay, such as \code{0.9998}, of an exponential moving
+#'   average of the weights of the list models; the averaged weights then
+#'   produce the scores. With 3 epochs, averaging halved the variation of the
+#'   list scores across seeds in the national voter file. With fewer epochs, it
+#'   changes the scores, because the average then includes early weights.
 #' @param seed Random seed.
 #' @param lambda For a sensitivity analysis of the estimated geographic prior,
 #'   the assumed rate at which members of one group have a name on the list
@@ -251,8 +282,11 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #'   \code{\link{lbisg}} as \code{pretrained} in later runs. The directory is
 #'   created if it does not exist.
 #' @param cluster.method Implementation of \eqn{k}-means for the clusters of
-#'   list scores. \code{"minibatch"} (the default) uses scikit-learn's
-#'   mini-batch \eqn{k}-means on the CPU. \code{"faiss"} uses exact
+#'   list scores. \code{"auto"} (the default) uses e-means when it is
+#'   available and mini-batch \eqn{k}-means otherwise; the method used is
+#'   reported in \code{fit$fields$surname$cluster.method}.
+#'   \code{"minibatch"} uses scikit-learn's mini-batch \eqn{k}-means on the
+#'   CPU. \code{"faiss"} uses exact
 #'   \eqn{k}-means in faiss, weighted by the number of people with each vector
 #'   of scores, on the GPU when one is available. \code{"emeans"} uses
 #'   e-means, a mini-batch \eqn{k}-means with averaged cluster counts and
@@ -267,15 +301,28 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #' @export
 lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
                           val.frac = 0.2, split.seed = 0, geo.folds = 5,
-                          K.grid = NULL, max.epochs = 100, patience = 5,
-                          batch.size = 512, seed = 42, lambda = 0,
+                          K.grid = NULL, max.epochs = 3, patience = NULL,
+                          batch.size = NULL, epochs = NULL,
+                          sampling = c("people", "names"),
+                          precision = c("auto", "fp32", "tf32", "bf16"),
+                          ema = NULL, seed = 42, lambda = 0,
                           gamma = 0, exhaustive = FALSE,
                           shrink = 0, shrink.grid = NULL,
                           embedding.model = "intfloat/multilingual-e5-large",
                           save.models = NULL, keep.scores = FALSE,
-                          cluster.method = c("minibatch", "faiss", "emeans")) {
+                          cluster.method = c("auto", "minibatch", "faiss",
+                                             "emeans")) {
   K.method <- match.arg(K.method)
   cluster.method <- match.arg(cluster.method)
+  sampling <- match.arg(sampling)
+  precision <- match.arg(precision)
+  if (!is.null(ema) && !(is.numeric(ema) && length(ema) == 1 && ema > 0 &&
+                         ema < 1)) {
+    stop("'ema' must be NULL or a number in (0, 1).")
+  }
+  if (!is.null(epochs) && !(length(epochs) == 1 && epochs >= 1)) {
+    stop("'epochs' must be NULL or a positive integer.")
+  }
   if (!(identical(shrink, "auto") ||
         (is.numeric(shrink) && length(shrink) == 1 && shrink >= 0 &&
          shrink < 1))) {
@@ -292,6 +339,7 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
     n.folds = n.folds, K.method = K.method, val.frac = val.frac,
     split.seed = split.seed, geo.folds = geo.folds, K.grid = K.grid,
     max.epochs = max.epochs, patience = patience, batch.size = batch.size,
+    epochs = epochs, sampling = sampling, precision = precision, ema = ema,
     seed = seed, lambda = lambda, gamma = gamma, exhaustive = exhaustive,
     shrink = shrink, shrink.grid = shrink.grid,
     embedding.model = embedding.model, save.models = save.models,
@@ -475,6 +523,7 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
     return(list(posterior = as.matrix(res$posterior), K = res$K,
                 K.used = res$K_used, Q = cv$Q, shrink = res$shrink,
                 Q.shrink = cv$Q.shrink, epochs = NULL,
+                cluster.method = res$cluster_method,
                 lists = unlist(sc[[2]]),
                 scores = if (isTRUE(control$keep.scores)) as.matrix(res$scores) else NULL))
   }
@@ -505,9 +554,13 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
     n_folds = as.integer(control$n.folds),
     geo_folds_J = as.integer(control$geo.folds),
     max_epochs = as.integer(control$max.epochs),
-    patience = as.integer(control$patience),
-    batch_size = as.integer(control$batch.size),
+    patience = lbisg_int_or_null(control$patience),
+    batch_size = lbisg_int_or_null(control$batch.size),
     seed = as.integer(control$seed),
+    epochs = lbisg_int_or_null(control$epochs),
+    sampling = control$sampling,
+    precision = control$precision,
+    ema = if (is.null(control$ema)) NULL else as.numeric(control$ema),
     verbose = verbose,
     k_method = control$K.method,
     val_frac = as.numeric(control$val.frac),
@@ -529,6 +582,7 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
     shrink = res$shrink,
     Q.shrink = cv$Q.shrink,
     epochs = unlist(res$epochs),
+    cluster.method = res$cluster_method,
     model.state = res$model_state,
     scores = if (isTRUE(control$keep.scores)) as.matrix(res$scores) else NULL
   )
@@ -638,7 +692,9 @@ lbisg_fit_pretrained <- function(names, geo, prior, first.names, K, control,
 #' @param max.epochs,patience Limits on the number of epochs: training of the
 #'   cross-validation models stops once the mean held-out loss has not
 #'   improved for \code{patience} epochs, or at \code{max.epochs}.
-#' @param batch.size Minibatch size, in names.
+#' @param batch.size Minibatch size, in names (\code{NULL}: as in
+#'   \code{\link{lbisg_control}}).
+#' @param precision,ema As in \code{\link{lbisg_control}}.
 #' @param n.folds Number of folds of names for choosing the number of epochs.
 #' @param seed Random seed.
 #' @param embedding.model Sentence-transformer for the name embeddings; use
@@ -653,10 +709,13 @@ lbisg_fit_pretrained <- function(names, geo, prior, first.names, K, control,
 #' }
 #' @export
 lbisg_train_lists <- function(lists, file, max.epochs = 100, patience = 100,
-                              batch.size = 64, n.folds = 5, seed = 42,
+                              batch.size = NULL, n.folds = 5, seed = 42,
+                              precision = c("auto", "fp32", "tf32", "bf16"),
+                              ema = NULL,
                               embedding.model =
                                 "intfloat/multilingual-e5-large",
                               verbose = TRUE) {
+  precision <- match.arg(precision)
   lists <- lbisg_check_lists(lists, "lists")
   if (length(lists) < 2) {
     stop("At least two lists are needed: each list is contrasted with the ",
@@ -674,12 +733,93 @@ lbisg_train_lists <- function(lists, file, max.epochs = 100, patience = 100,
     emb = emb, onmat = lbisg_list_matrix(uniq, lists),
     counts = rep(1, length(uniq)), groups = names(lists),
     path = path.expand(file), J = as.integer(n.folds),
-    max_epochs = as.integer(max.epochs), patience = as.integer(patience),
-    batch_size = as.integer(batch.size), seed = as.integer(seed),
-    embedding = lbisg_transformer(embedding.model), verbose = verbose
+    max_epochs = as.integer(max.epochs),
+    patience = lbisg_int_or_null(patience),
+    batch_size = lbisg_int_or_null(batch.size), seed = as.integer(seed),
+    embedding = lbisg_transformer(embedding.model), verbose = verbose,
+    precision = precision, ema = if (is.null(ema)) NULL else as.numeric(ema)
   )
   invisible(file)
 }
+
+
+#' Add lists to saved list models
+#'
+#' Trains a network for each new list and adds it to a file of list models
+#' written by \code{\link{lbisg}} (\code{save.models}) or
+#' \code{\link{lbisg_train_lists}}. The network of each list shares no
+#' parameters with the others, so the networks of the new lists are trained
+#' alone and the saved networks are unchanged: adding a list takes about as
+#' long as fitting one list, not all of them.
+#'
+#' @param file Model file to extend.
+#' @param lists Named list of character vectors: the name list of each new
+#'   group. The names must differ from those of the lists in \code{file}.
+#' @param names Character vector of training names, one element per person.
+#'   For a model saved by \code{\link{lbisg}}, pass the names of the people in
+#'   the data that produced it. For a model of \code{\link{lbisg_train_lists}},
+#'   pass the distinct names of all the lists, old and new.
+#' @param out Path of the extended file. Defaults to \code{file}, which is then
+#'   overwritten.
+#' @param field Name field to extend (\code{"surname"} or \code{"first"}) in a
+#'   file with models for several fields.
+#' @param epochs Number of training epochs. The default of \code{NULL} uses
+#'   the number with which the saved models were fit.
+#' @param batch.size,seed,precision,ema As in \code{\link{lbisg_control}}.
+#' @param embedding.model Sentence-transformer for the name embeddings; use the
+#'   model with which the saved models were fit.
+#' @param verbose Print progress.
+#' @return The path of the extended model file, invisibly.
+#' @examples
+#' \dontrun{
+#' lbisg_add_lists("models.pt", list(hmong = hmong_surnames),
+#'                 names = df$surname, field = "surname")
+#' }
+#' @export
+lbisg_add_lists <- function(file, lists, names, out = file,
+                            field = c("surname", "first"), epochs = NULL,
+                            batch.size = NULL, seed = 42,
+                            precision = c("auto", "fp32", "tf32", "bf16"),
+                            ema = NULL,
+                            embedding.model =
+                              "intfloat/multilingual-e5-large",
+                            verbose = TRUE) {
+  field <- match.arg(field)
+  precision <- match.arg(precision)
+  if (!file.exists(file)) stop("Model file '", file, "' does not exist.")
+  lists <- lbisg_check_lists(lists, "lists")
+  lists <- lapply(lists, function(l) unique(gsub("\\s+", " ", l)))
+  nm <- gsub("\\s+", " ", lbisg_clean(names))
+  nm <- nm[!is.na(nm) & nm != ""]
+  if (length(nm) == 0) stop("'names' has no non-missing names.")
+  uniq <- unique(nm)
+  counts <- tabulate(match(nm, uniq), nbins = length(uniq))
+  onm <- lbisg_list_matrix(uniq, lists)
+  if (any(colSums(onm) == 0)) {
+    stop("No name in 'names' appears on the list for: ",
+         paste(names(lists)[colSums(onm) == 0], collapse = ", "), ".")
+  }
+  ensure_lbisg_python()
+  mod <- get_lbisg_module()
+  if (verbose) message("Embedding ", length(uniq), " distinct names...")
+  emb <- ebisg_embed_names(uniq,
+                           transformer = lbisg_transformer(embedding.model))
+  fields <- mod$model_fields(path.expand(file))
+  mod$add_list_models(
+    path = path.expand(file), emb = emb, onmat = onm, counts = counts,
+    groups = names(lists), out = path.expand(out),
+    field = if (is.null(fields)) NULL else field,
+    epochs = lbisg_int_or_null(epochs),
+    batch_size = lbisg_int_or_null(batch.size), seed = as.integer(seed),
+    precision = precision, ema = if (is.null(ema)) NULL else as.numeric(ema),
+    verbose = verbose
+  )
+  invisible(out)
+}
+
+
+# NULL stays NULL (None in Python); anything else becomes an integer.
+lbisg_int_or_null <- function(x) if (is.null(x)) NULL else as.integer(x)
 
 
 # Embedding model: a HuggingFace model ID, or a list with a 'transformer'
