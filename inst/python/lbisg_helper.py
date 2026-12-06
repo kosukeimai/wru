@@ -538,24 +538,33 @@ class _RidgeFeatures:
     and s the overall people-weighted standard deviation of the embeddings;
     with `linear`, the standardized embeddings (x - m) / s are appended."""
 
-    def __init__(self, X: torch.Tensor, w: torch.Tensor, H: int,
-                 seed: int, linear: bool = False) -> None:
+    def __init__(self, X: torch.Tensor, w: torch.Tensor | None, H: int,
+                 seed: int, linear: bool = False,
+                 m: torch.Tensor | None = None,
+                 sd: float | None = None) -> None:
         self.X = X
         self.linear = linear
+        self.H = int(H)
+        self.seed = int(seed)
         self.dim = 1 + H + (X.shape[1] if linear else 0)
         dev = X.device
         D = X.shape[1]
-        m = torch.zeros(D, dtype=torch.float64, device=dev)
-        for s in range(0, len(X), RIDGE_CHUNK):
-            m += (X[s:s + RIDGE_CHUNK].double()
-                  * w[s:s + RIDGE_CHUNK, None]).sum(0)
-        m /= w.sum()
-        ss = torch.zeros((), dtype=torch.float64, device=dev)
-        for s in range(0, len(X), RIDGE_CHUNK):
-            x = X[s:s + RIDGE_CHUNK].double() - m
-            ss += ((x ** 2).sum(1) * w[s:s + RIDGE_CHUNK]).sum()
-        self.sd = float((ss / w.sum() / D) ** 0.5)
-        self.m = m.float()
+        if m is None or sd is None:
+            assert w is not None
+            mm = torch.zeros(D, dtype=torch.float64, device=dev)
+            for s in range(0, len(X), RIDGE_CHUNK):
+                mm += (X[s:s + RIDGE_CHUNK].double()
+                       * w[s:s + RIDGE_CHUNK, None]).sum(0)
+            mm /= w.sum()
+            ss = torch.zeros((), dtype=torch.float64, device=dev)
+            for s in range(0, len(X), RIDGE_CHUNK):
+                x = X[s:s + RIDGE_CHUNK].double() - mm
+                ss += ((x ** 2).sum(1) * w[s:s + RIDGE_CHUNK]).sum()
+            self.sd = float((ss / w.sum() / D) ** 0.5)
+            self.m = mm.float()
+        else:
+            self.m = torch.as_tensor(m, dtype=torch.float32, device=dev)
+            self.sd = float(sd)
         g = torch.Generator(device="cpu")
         g.manual_seed(int(seed))
         self.W = (torch.randn(D, H, generator=g) / D ** 0.5).to(dev)
@@ -575,7 +584,7 @@ def _weighted_ap(pred: torch.Tensor, y: torch.Tensor,
     """Mean over lists (with a member among the rows) of the people-weighted
     average precision of `pred` for the 0/1 membership `y`."""
     order = torch.argsort(pred, 0, descending=True)
-    yo = y.gather(0, order)
+    yo = y.gather(0, order).float()
     wo = w[order]
     tp = torch.cumsum(yo * wo, 0)
     tot = torch.cumsum(wo, 0)
@@ -615,8 +624,61 @@ def _platt(pred: torch.Tensor, y: torch.Tensor, w: torch.Tensor,
     a0 = torch.logit(torch.as_tensor(0.5 / float(sw), dtype=torch.float64))
     a = torch.where(bad, a0.to(a.device), a)
     b = torch.where(bad, torch.zeros_like(b), b)
-    A, B = a.float(), b.float()
-    return lambda p: torch.sigmoid(A + B * (p - mu) / sdp)
+    return _Calibration(a.float(), b.float(), mu.float(), sdp.float())
+
+
+class _Calibration:
+    """Per-list map p -> sigmoid(A + B (p - mu) / sdp) of _platt()."""
+
+    def __init__(self, A: torch.Tensor, B: torch.Tensor, mu: torch.Tensor,
+                 sdp: torch.Tensor) -> None:
+        self.A, self.B, self.mu, self.sdp = A, B, mu, sdp
+
+    def __call__(self, p: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.A + self.B * (p - self.mu) / self.sdp)
+
+    def state(self) -> dict[str, torch.Tensor]:
+        return dict(A=self.A.cpu(), B=self.B.cpu(), mu=self.mu.cpu(),
+                    sdp=self.sdp.cpu())
+
+
+def _fold_grams(feats: _RidgeFeatures, test: list[torch.Tensor],
+                wg: torch.Tensor, Y: torch.Tensor
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-fold cross-products Z'WZ (J, P, P) and Z'WY (J, P, L), float64."""
+    J, P, L = len(test), feats.dim, Y.shape[1]
+    dev = Y.device
+    G = torch.zeros(J, P, P, dtype=torch.float64, device=dev)
+    B = torch.zeros(J, P, L, dtype=torch.float64, device=dev)
+    for j in range(J):
+        for s in range(0, len(test[j]), RIDGE_CHUNK):
+            r = test[j][s:s + RIDGE_CHUNK]
+            z = feats(r)
+            zw = z * wg[r, None]
+            G[j] += (zw.T @ z).double()
+            B[j] += (zw.T @ Y[r].float()).double()
+    return G, B
+
+
+def _ridge_solve(G: torch.Tensor, B: torch.Tensor, keep: Sequence[int],
+                 lam: float) -> torch.Tensor:
+    """Ridge coefficients from the folds `keep`; the penalty is lam times
+    trace(Z'WZ) / P, and the intercept (feature 0) is not penalized."""
+    Gs = G[list(keep)].sum(0)
+    Bs = B[list(keep)].sum(0)
+    P = Gs.shape[0]
+    reg = lam * float(torch.trace(Gs)) / P
+    Gs.diagonal().add_(reg)
+    Gs[0, 0] -= reg
+    return torch.linalg.solve(Gs, Bs).float()
+
+
+def _ridge_predict(feats: _RidgeFeatures, beta: torch.Tensor,
+                   rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(len(rows), beta.shape[1], device=beta.device)
+    for s in range(0, len(rows), RIDGE_CHUNK):
+        out[s:s + RIDGE_CHUNK] = feats(rows[s:s + RIDGE_CHUNK]) @ beta
+    return out
 
 
 def ridge_scores_oof(
@@ -641,10 +703,13 @@ def ridge_scores_oof(
     The cross-products Z'WZ and Z'WY are accumulated once per fold, so each
     fit is a single linear solve.
 
-    In the national voter file, this took about 2 to 3 minutes per fold on
-    half an A100 (first names), against about 10 minutes for the networks
-    with epochs=2. With weight_power below 1, it was more accurate than the
-    networks for names with few people.
+    On files of 20,000 to 20 million people drawn from the first names of
+    the national voter file, with weight_power=0.5, the people-weighted
+    average precision was .563 / .566 / .562 / .567 against .525 / .540 /
+    .547 / .567 for list_scores_oof(epochs=2) (seed noise about .002), the
+    unweighted average precision was higher at every size, and on half an
+    A100 the time was 10 s / 25 s / 46 s / 155 s against 18 s / 26 s / 57 s
+    / 403 s.
 
     Args:
         emb: (n_names, D) name embeddings.
@@ -672,8 +737,7 @@ def ridge_scores_oof(
     if not lambdas or min(lambdas) <= 0:
         raise ValueError("lambdas must be positive")
     device = _device()
-    X, Y, W = _tensors(emb, onmat, counts, device)
-    Y = Y.float()
+    X, Y, W = _tensors(emb, onmat, counts, device)  # Y stays uint8
     W = W.double()
     n, L = Y.shape
     H = int(n_features) if n_features is not None else min(8192, n)
@@ -689,30 +753,13 @@ def ridge_scores_oof(
     _log(verbose, f"  list scores: random-feature ridge, {H} features, "
                   f"weight power {weight_power:g}, on {device.type}")
 
-    G = torch.zeros(J, P, P, dtype=torch.float64, device=device)
-    B = torch.zeros(J, P, L, dtype=torch.float64, device=device)
-    for j in range(J):
-        for s in range(0, len(test[j]), RIDGE_CHUNK):
-            r = test[j][s:s + RIDGE_CHUNK]
-            z = feats(r)
-            zw = z * wg[r, None]
-            G[j] += (zw.T @ z).double()
-            B[j] += (zw.T @ Y[r]).double()
+    G, B = _fold_grams(feats, test, wg, Y)
 
     def solve(excl: set[int], lam: float) -> torch.Tensor:
-        keep = [j for j in range(J) if j not in excl]
-        Gs = G[keep].sum(0)
-        Bs = B[keep].sum(0)
-        reg = lam * float(torch.trace(Gs)) / P
-        Gs.diagonal().add_(reg)
-        Gs[0, 0] -= reg
-        return torch.linalg.solve(Gs, Bs).float()
+        return _ridge_solve(G, B, [j for j in range(J) if j not in excl], lam)
 
     def predict(beta: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
-        out = torch.empty(len(rows), L, device=device)
-        for s in range(0, len(rows), RIDGE_CHUNK):
-            out[s:s + RIDGE_CHUNK] = feats(rows[s:s + RIDGE_CHUNK]) @ beta
-        return out
+        return _ridge_predict(feats, beta, rows)
 
     scores = np.full((n, L), np.nan, np.float32)
     info: dict[int, dict[str, Any]] = {}
@@ -745,6 +792,135 @@ def ridge_scores_oof(
     return scores, info
 
 
+def _ridge_fit_lists(feats: _RidgeFeatures, Y: torch.Tensor,
+                     W: torch.Tensor, wg: torch.Tensor,
+                     test: list[torch.Tensor], lam: float | None,
+                     lambdas: Sequence[float]
+                     ) -> tuple[torch.Tensor, _Calibration, float,
+                                dict[float, float]]:
+    """Ridge coefficients on all folds and a Platt calibration fit to the
+    out-of-fold predictions. With lam None, the penalty with the highest
+    mean out-of-fold people-weighted average precision is used."""
+    J = len(test)
+    G, B = _fold_grams(feats, test, wg, Y)
+    Wf = W.float()
+    cand = [float(lam)] if lam is not None else [float(v) for v in lambdas]
+    ap: dict[float, float] = {}
+    best: tuple[float, list[torch.Tensor]] | None = None
+    for lv in cand:
+        preds = [_ridge_predict(
+            feats, _ridge_solve(G, B, [i for i in range(J) if i != j], lv),
+            test[j]) for j in range(J)]
+        ap[lv] = float(np.nanmean([_weighted_ap(p, Y[test[j]], Wf[test[j]])
+                                   for j, p in enumerate(preds)]))
+        if best is None or ap[lv] > ap[best[0]]:
+            best = (lv, preds)
+    assert best is not None
+    rows = torch.cat(test)
+    cal = _platt(torch.cat(best[1]), Y[rows], Wf[rows])
+    beta = _ridge_solve(G, B, list(range(J)), best[0])
+    return beta, cal, best[0], ap
+
+
+def fit_ridge_model(emb: npt.ArrayLike, onmat: npt.ArrayLike,
+                    counts: npt.ArrayLike, groups: Sequence[str],
+                    path: str | None = None, lam: float | None = None,
+                    J: int = 5, n_features: int | None = None,
+                    weight_power: float = 0.5,
+                    lambdas: Sequence[float] | None = None, seed: int = 42,
+                    fold_seed: int = 2026,
+                    embedding: str = "intfloat/multilingual-e5-large",
+                    verbose: bool = True) -> dict[str, Any]:
+    """Fit the random-feature ridge list model on all names, for
+    pretrained_scores() and add_list_models().
+
+    The model is ridge_scores_oof() fit to all the names: the coefficients
+    use every name, and the per-list Platt calibration is fit to the
+    out-of-fold predictions over J name folds. With `lam` None, the penalty
+    is chosen from `lambdas` by out-of-fold average precision. The saved
+    state holds the feature seed, the embedding mean and scale, the
+    coefficients and the calibration, so the random features are rebuilt
+    exactly when the model is used or extended.
+
+    Returns:
+        dict with the penalty and the state (also written to `path`).
+    """
+    if not 0 <= weight_power <= 1:
+        raise ValueError("weight_power must be in [0, 1]")
+    device = _device()
+    X, Y, W = _tensors(emb, onmat, counts, device)  # Y stays uint8
+    W = W.double()
+    n = len(X)
+    H = int(n_features) if n_features is not None else min(8192, n)
+    fold = name_folds(counts, J, fold_seed)
+    test = [torch.as_tensor(np.flatnonzero(fold == j), device=device)
+            for j in range(J)]
+    feats = _RidgeFeatures(X, W, H, seed)
+    wg = (W ** float(weight_power)).float()
+    beta, cal, lam, ap = _ridge_fit_lists(
+        feats, Y, W, wg, test, lam, lambdas or RIDGE_LAMBDAS)
+    state = dict(
+        kind="ridge",
+        state=dict(beta=beta.cpu(), m=feats.m.cpu(), **cal.state()),
+        sd=feats.sd, seed=int(seed), n_features=H, dim=int(X.shape[1]),
+        weight_power=float(weight_power), lam=float(lam), J=int(J),
+        fold_seed=int(fold_seed), inner_ap=ap,
+        groups=[groups] if isinstance(groups, str)
+        else [str(g) for g in groups], embedding=embedding,
+        normalisation="upper case, internal spaces collapsed")
+    if path is not None:
+        torch.save(state, path)
+        _log(verbose, f"  saved ridge list model ({Y.shape[1]} lists, "
+                      f"penalty {lam:g}) to {path}")
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return dict(lam=float(lam), state=state)
+
+
+def _ridge_state_scores(ck: dict[str, Any], X: torch.Tensor) -> Array:
+    """List scores of a saved ridge model (fit_ridge_model()) for the
+    embeddings X."""
+    s = ck["state"]
+    dev = X.device
+    feats = _RidgeFeatures(X, None, int(ck["n_features"]), int(ck["seed"]),
+                           m=s["m"], sd=float(ck["sd"]))
+    cal = _Calibration(*(s[k].float().to(dev) for k in ("A", "B", "mu",
+                                                         "sdp")))
+    beta = s["beta"].float().to(dev)
+    rows = torch.arange(len(X), device=dev)
+    with torch.no_grad():
+        p = cal(_ridge_predict(feats, beta, rows)).clamp(1e-7, 1 - 1e-7)
+    return p.cpu().numpy()
+
+
+def _add_ridge_lists(old: dict[str, Any], emb: npt.ArrayLike,
+                     onmat: npt.ArrayLike, counts: npt.ArrayLike,
+                     groups: list[str]) -> dict[str, Any]:
+    """Saved ridge model `old` extended by lists fit with its features,
+    penalty and folds on the training names `emb` with `counts`."""
+    device = _device()
+    X, Y, W = _tensors(emb, onmat, counts, device)  # Y stays uint8
+    W = W.double()
+    feats = _RidgeFeatures(X, None, int(old["n_features"]), int(old["seed"]),
+                           m=old["state"]["m"], sd=float(old["sd"]))
+    J = int(old.get("J", 5))
+    fold = name_folds(counts, J, int(old.get("fold_seed", 2026)))
+    test = [torch.as_tensor(np.flatnonzero(fold == j), device=device)
+            for j in range(J)]
+    wg = (W ** float(old["weight_power"])).float()
+    beta, cal, _, _ = _ridge_fit_lists(feats, Y, W, wg, test,
+                                       float(old["lam"]), [])
+    new = dict(beta=beta.cpu(), **cal.state())
+    merged = dict(old)
+    st = dict(old["state"])
+    st["beta"] = torch.cat([st["beta"], new["beta"]], 1)
+    for k in ("A", "B", "mu", "sdp"):
+        st[k] = torch.cat([st[k], new[k]])
+    merged["state"] = st
+    merged["groups"] = list(old["groups"]) + groups
+    return merged
+
+
 def list_model_state(model: StackedLists, groups: Sequence[str],
                      embedding: str = "intfloat/multilingual-e5-large",
                      ) -> dict[str, Any]:
@@ -760,6 +936,7 @@ def list_model_state(model: StackedLists, groups: Sequence[str],
         W1=f(model.W1.view(-1, L, h1).permute(1, 0, 2)),
         b1=f(model.b1.view(L, h1)), W2=f(model.W2), b2=f(model.b2),
         W3=f(model.W3[..., 0]), b3=f(model.b3[:, 0]))
+    groups = [groups] if isinstance(groups, str) else groups
     return dict(state=state, groups=[str(g) for g in groups],
                 embedding=embedding,
                 normalisation="upper case, internal spaces collapsed")
@@ -881,10 +1058,24 @@ def add_list_models(path: str, emb: npt.ArrayLike, onmat: npt.ArrayLike,
         old = ck["fields"][field]
     else:
         old = ck
-    groups = [str(g) for g in groups]
+    groups = [groups] if isinstance(groups, str) else [str(g) for g in groups]
     dup = sorted(set(groups) & set(old["groups"]))
     if dup:
         raise ValueError(f"The saved models already have lists {dup}.")
+    if old.get("kind") == "ridge":
+        if np.asarray(emb).shape[1] != int(old["dim"]):
+            raise ValueError(f"The embeddings have {np.asarray(emb).shape[1]}"
+                             f" dimensions; the saved model expects "
+                             f"{old['dim']}.")
+        merged = _add_ridge_lists(old, emb, onmat, counts, groups)
+        if multi:
+            ck["fields"][field] = merged
+        else:
+            ck = merged
+        torch.save(ck, out or path)
+        _log(verbose, f"  added {len(groups)} ridge lists (penalty "
+                      f"{old['lam']:g}) to {out or path}")
+        return dict(epochs=None, groups=merged["groups"])
     if np.asarray(emb).shape[1] != old["state"]["W1"].shape[1]:
         raise ValueError(f"The embeddings have {np.asarray(emb).shape[1]} "
                          f"dimensions; the saved models expect "
@@ -1392,9 +1583,6 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
 
     if list_method not in ("mlp", "ridge"):
         raise ValueError('list_method must be "mlp" or "ridge"')
-    if list_method == "ridge" and keep_model:
-        raise ValueError("Saving list models is available for "
-                         'list_method="mlp" only.')
     _log(verbose, f"  fitting list scores on {len(used)} distinct names")
     if list_method == "ridge":
         scores, info = ridge_scores_oof(
@@ -1417,7 +1605,17 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
             ema=None if ema is None else float(ema),
             sample_power=float(sample_power))
     state = None
-    if keep_model:
+    if keep_model and list_method == "ridge":
+        # the median of the penalties selected in the name folds
+        lam = float(np.median([info[k]["selected_lambda"] for k in info]))
+        state = fit_ridge_model(
+            emb_unique[used], np.asarray(onmat_unique)[used], counts[used],
+            groups or [], None, lam=lam, J=int(n_folds),
+            n_features=None if ridge_features is None
+            else int(ridge_features),
+            weight_power=float(ridge_power), seed=int(seed),
+            embedding=embedding, verbose=verbose)["state"]
+    elif keep_model:
         ep = max(1, int(round(np.mean([info[k]["selected_epochs"]
                                        for k in info]))))
         state = fit_list_model(
@@ -1522,6 +1720,16 @@ def pretrained_scores(emb_unique: npt.ArrayLike, path: str,
             raise ValueError(f"{path} has no list models for the {field} "
                              f"field.")
         ck = ck["fields"][field]
+    if ck.get("kind") == "ridge":
+        X = torch.as_tensor(np.asarray(emb_unique, np.float32),
+                            device=_device())
+        if X.shape[1] != int(ck["dim"]):
+            raise ValueError(f"The embeddings have {X.shape[1]} dimensions; "
+                             f"the model expects {ck['dim']}.")
+        if len(X) == 0:
+            return (np.zeros((0, len(ck["groups"])), np.float32),
+                    [str(g) for g in ck["groups"]])
+        return _ridge_state_scores(ck, X), [str(g) for g in ck["groups"]]
     s = {k: v.float() for k, v in ck["state"].items()}
     X = torch.as_tensor(np.asarray(emb_unique, np.float32))
     if X.shape[1] != s["W1"].shape[1]:

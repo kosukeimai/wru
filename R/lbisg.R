@@ -297,14 +297,17 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #'   \code{"ridge"} fits one ridge regression of all the lists on random
 #'   features of the embeddings, with the penalty chosen by cross-validation
 #'   and a logistic calibration for each list (\code{ridge.features},
-#'   \code{ridge.power} and \code{ridge.lambdas} apply). In the national voter
-#'   file, ridge was about four times faster on a GPU and needs no GPU for
-#'   moderate files. With \code{ridge.power = 0.5}, its race predictions
-#'   were about 0.002 less accurate than the networks' (top-1 against
-#'   self-reported race), and it separated more groups of names. In the 1930
-#'   full-count census, it predicted country of origin from names slightly
-#'   better than the networks. Models fit with \code{"ridge"} cannot yet be
-#'   saved with \code{save.models}.
+#'   \code{ridge.power} and \code{ridge.lambdas} apply). On files of 20,000
+#'   to 20 million people drawn from the first names of the national voter
+#'   file, ridge with \code{ridge.power = 0.5} predicted list membership as
+#'   well as the networks for common names and better for rare names and
+#'   short lists, and took up to 2.6 times less time; the advantage was
+#'   largest for small files. On the full national file, its race predictions
+#'   were about 0.002 less accurate (top-1 against self-reported race), and
+#'   in the 1930 full-count census it predicted country of origin from names
+#'   slightly better than the networks. With \code{save.models}, the ridge
+#'   model is refit to all names (at the median of the penalties chosen in
+#'   the folds), and \code{\link{lbisg_add_lists}} extends it in seconds.
 #' @param ridge.features Number of random features for \code{list.method =
 #'   "ridge"} (\code{NULL}: 8,192, or the number of distinct names if fewer).
 #'   Time and memory grow with the square of this number.
@@ -362,9 +365,6 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
                                    length(ridge.lambdas) >= 1 &&
                                    all(ridge.lambdas > 0))) {
     stop("'ridge.lambdas' must be NULL or positive numbers.")
-  }
-  if (list.method == "ridge" && !is.null(save.models)) {
-    stop("'save.models' is available for list.method = \"mlp\" only.")
   }
   K.method <- match.arg(K.method)
   cluster.method <- match.arg(cluster.method)
@@ -631,7 +631,7 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
     val_frac = as.numeric(control$val.frac),
     split_seed = as.integer(control$split.seed),
     keep_model = !is.null(control$save.models),
-    groups = names(lst),
+    groups = as.list(names(lst)),
     embedding = lbisg_transformer(control$embedding.model),
     shrink = lbisg_shrink_args(control)$shrink,
     shrink_grid = lbisg_shrink_args(control)$shrink_grid,
@@ -803,7 +803,7 @@ lbisg_train_lists <- function(lists, file, max.epochs = 100, patience = 100,
                            transformer = lbisg_transformer(embedding.model))
   res <- mod$fit_list_model(
     emb = emb, onmat = lbisg_list_matrix(uniq, lists),
-    counts = rep(1, length(uniq)), groups = names(lists),
+    counts = rep(1, length(uniq)), groups = as.list(names(lists)),
     path = path.expand(file), J = as.integer(n.folds),
     max_epochs = as.integer(max.epochs),
     patience = lbisg_int_or_null(patience),
@@ -822,7 +822,12 @@ lbisg_train_lists <- function(lists, file, max.epochs = 100, patience = 100,
 #' \code{\link{lbisg_train_lists}}. The network of each list shares no
 #' parameters with the others, so the networks of the new lists are trained
 #' alone and the saved networks are unchanged: adding a list takes about as
-#' long as fitting one list, not all of them.
+#' long as fitting one list, not all of them. A file of ridge models
+#' (\code{list.method = "ridge"}) is extended with the same random features,
+#' penalty and name folds: the coefficients of the new lists take one pass
+#' over the training names and a few linear solves, and \code{epochs},
+#' \code{batch.size}, \code{precision}, \code{ema} and \code{sample.power}
+#' do not apply.
 #'
 #' @param file Model file to extend.
 #' @param lists Named list of character vectors: the name list of each new
@@ -880,7 +885,7 @@ lbisg_add_lists <- function(file, lists, names, out = file,
   fields <- mod$model_fields(path.expand(file))
   mod$add_list_models(
     path = path.expand(file), emb = emb, onmat = onm, counts = counts,
-    groups = names(lists), out = path.expand(out),
+    groups = as.list(names(lists)), out = path.expand(out),
     field = if (is.null(fields)) NULL else field,
     epochs = lbisg_int_or_null(epochs),
     batch_size = lbisg_int_or_null(batch.size), seed = as.integer(seed),

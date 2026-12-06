@@ -42,6 +42,19 @@ cross-validated on the other folds, or trained for a fixed number of epochs.
   .8283 / .8504 / .8349 in FL / LA / NC, against .8288 / .8484 / .8334 with the default.
   The number of first-name clusters that held at least 500 people with a posterior above
   .8 rose from 39 to 42.
+- **Ridge (`list.method = "ridge"`):** all five folds of list scores, first names,
+  half an A100, against the networks with `epochs = 2`:
+
+  | People in the file | Distinct names | Networks | Ridge (`ridge.power = 0.5`) |
+  |---|---|---|---|
+  | 20,000 | 5,038 | 18 s | 10 s |
+  | 200,000 | 25,621 | 26 s | 25 s |
+  | 2 million | 129,673 | 57 s | 46 s |
+  | 20 million | 634,136 | 403 s | 155 s |
+  | 218 million (national) | 3.3 million | about 50 min | about 12 min |
+
+  On the CPU, the 1930 full-count census (115 million people) took about 20 minutes on
+  32 threads for both name fields, against about 500 node-minutes for the networks.
 - **Surnames:** the surname times are projected from first names. A bf16 step
   costs about the same for either field.
 - **Memory:** the surname embeddings (13.3 GB in float16) need a 40 GB GPU.

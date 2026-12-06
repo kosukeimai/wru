@@ -57,7 +57,12 @@ written by \code{\link{lbisg}} (\code{save.models}) or
 \code{\link{lbisg_train_lists}}. The network of each list shares no
 parameters with the others, so the networks of the new lists are trained
 alone and the saved networks are unchanged: adding a list takes about as
-long as fitting one list, not all of them.
+long as fitting one list, not all of them. A file of ridge models
+(\code{list.method = "ridge"}) is extended with the same random features,
+penalty and name folds: the coefficients of the new lists take one pass
+over the training names and a few linear solves, and \code{epochs},
+\code{batch.size}, \code{precision}, \code{ema} and \code{sample.power}
+do not apply.
 }
 \examples{
 \dontrun{

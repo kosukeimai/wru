@@ -180,14 +180,17 @@ default) fits a small neural network for each list
 \code{"ridge"} fits one ridge regression of all the lists on random
 features of the embeddings, with the penalty chosen by cross-validation
 and a logistic calibration for each list (\code{ridge.features},
-\code{ridge.power} and \code{ridge.lambdas} apply). In the national voter
-file, ridge was about four times faster on a GPU and needs no GPU for
-moderate files. With \code{ridge.power = 0.5}, its race predictions
-were about 0.002 less accurate than the networks' (top-1 against
-self-reported race), and it separated more groups of names. In the 1930
-full-count census, it predicted country of origin from names slightly
-better than the networks. Models fit with \code{"ridge"} cannot yet be
-saved with \code{save.models}.}
+\code{ridge.power} and \code{ridge.lambdas} apply). On files of 20,000
+to 20 million people drawn from the first names of the national voter
+file, ridge with \code{ridge.power = 0.5} predicted list membership as
+well as the networks for common names and better for rare names and
+short lists, and took up to 2.6 times less time; the advantage was
+largest for small files. On the full national file, its race predictions
+were about 0.002 less accurate (top-1 against self-reported race), and
+in the 1930 full-count census it predicted country of origin from names
+slightly better than the networks. With \code{save.models}, the ridge
+model is refit to all names (at the median of the penalties chosen in
+the folds), and \code{\link{lbisg_add_lists}} extends it in seconds.}
 
 \item{ridge.features}{Number of random features for \code{list.method =
   "ridge"} (\code{NULL}: 8,192, or the number of distinct names if fewer).

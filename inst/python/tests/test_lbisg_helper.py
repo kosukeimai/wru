@@ -303,6 +303,53 @@ def test_add_list_models_appends_without_changing_the_saved_lists(
                            field="surname", verbose=False)
 
 
+def test_saved_ridge_model_scores_and_learns_the_lists(tmp_path: Any) -> None:
+    emb, onmat, counts = separable_names()
+    path = str(tmp_path / "r.pt")
+    res = lb.fit_ridge_model(emb, onmat, counts, ["a", "b"], None, J=3,
+                             n_features=128, verbose=False)
+    assert res["lam"] in lb.RIDGE_LAMBDAS
+    lb.save_models(path, dict(first=res["state"]))
+    scores, groups = lb.pretrained_scores(emb, path, "first")
+    assert groups == ["a", "b"] and scores.shape == onmat.shape
+    assert np.all((scores > 0) & (scores < 1))
+    for col in range(2):
+        on = onmat[:, col] == 1
+        assert scores[on, col].mean() > scores[~on, col].mean() + 0.2
+    again = lb.fit_ridge_model(emb, onmat, counts, ["a", "b"], None, J=3,
+                               n_features=128, lam=res["lam"],
+                               verbose=False)["state"]
+    np.testing.assert_allclose(again["state"]["beta"],
+                               res["state"]["state"]["beta"], rtol=1e-5,
+                               atol=1e-6)
+
+
+def test_add_list_models_extends_a_ridge_model(tmp_path: Any) -> None:
+    emb, onmat, counts = separable_names(n=200)
+    path, out = str(tmp_path / "r.pt"), str(tmp_path / "r2.pt")
+    lb.save_models(path, dict(surname=lb.fit_ridge_model(
+        emb, onmat[:, :1], counts, ["a"], None, J=3, n_features=64,
+        verbose=False)["state"]))
+    res = lb.add_list_models(path, emb, onmat[:, 1:], counts, "b", out=out,
+                             field="surname", verbose=False)
+    assert res == dict(epochs=None, groups=["a", "b"])
+    before, _ = lb.pretrained_scores(emb, path, "surname")
+    after, groups = lb.pretrained_scores(emb, out, "surname")
+    assert groups == ["a", "b"]
+    np.testing.assert_allclose(after[:, :1], before, atol=1e-6)
+    # the added list equals a model of both lists fit at the same penalty
+    lam = torch.load(path, weights_only=False)["fields"]["surname"]["lam"]
+    both = lb.fit_ridge_model(emb, onmat, counts, ["a", "b"], None, J=3,
+                              n_features=64, lam=lam, verbose=False)
+    lb.save_models(str(tmp_path / "both.pt"), dict(surname=both["state"]))
+    np.testing.assert_allclose(
+        after, lb.pretrained_scores(emb, str(tmp_path / "both.pt"),
+                                    "surname")[0], atol=1e-4)
+    with pytest.raises(ValueError, match="already"):
+        lb.add_list_models(out, emb, onmat[:, 1:], counts, ["b"],
+                           field="surname", verbose=False)
+
+
 # ---------------------------------------------------------------------------
 # Clusters, the number of clusters and the posterior
 # ---------------------------------------------------------------------------
@@ -515,10 +562,13 @@ def test_lbisg_field_runs_end_to_end(sim_small: dict[str, Any]) -> None:
                            verbose=False)
     assert ridge["posterior"].shape == sim_small["prior"].shape
     assert np.isfinite(ridge["posterior"]).all()
-    with pytest.raises(ValueError, match="mlp"):
-        lb.lbisg_field(emb, idx, onmat, sim_small["geo"], sim_small["prior"],
-                       K=4, n_folds=3, list_method="ridge", keep_model=True,
-                       verbose=False)
+    kept = lb.lbisg_field(emb, idx, onmat, sim_small["geo"],
+                          sim_small["prior"], K=4, n_folds=3,
+                          list_method="ridge", ridge_features=32,
+                          keep_model=True, groups=["a", "b", "c"],
+                          verbose=False)
+    assert kept["model_state"]["kind"] == "ridge"
+    assert kept["model_state"]["groups"] == ["a", "b", "c"]
 
 
 def test_combine_fields_divides_out_the_repeated_prior() -> None:
