@@ -15,6 +15,7 @@ lbisg_add_lists(
   seed = 42,
   precision = c("auto", "fp32", "tf32", "bf16"),
   ema = NULL,
+  sample.power = 1,
   embedding.model = "intfloat/multilingual-e5-large",
   verbose = TRUE
 )
@@ -39,7 +40,8 @@ file with models for several fields.}
 \item{epochs}{Number of training epochs. The default of \code{NULL} uses
 the number with which the saved models were fit.}
 
-\item{batch.size, seed, precision, ema}{As in \code{\link{lbisg_control}}.}
+\item{batch.size, seed, precision, ema, sample.power}{As in
+\code{\link{lbisg_control}}.}
 
 \item{embedding.model}{Sentence-transformer for the name embeddings; use the
 model with which the saved models were fit.}

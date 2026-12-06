@@ -25,11 +25,23 @@ cross-validated on the other folds, or trained for a fixed number of epochs.
 | Earlier wru and paper code: per-list networks in a Python loop, fp32, cross-validation over 1 to 3 epochs | 9.0 to 9.8 h | about 93 GPU-hours | measured (production runs) |
 | Current code, `precision = "fp32"`, cross-validation (the defaults otherwise) | about 4 h | about 40 GPU-hours | projected from a half-A100 slice |
 | Current code, `precision = "tf32"`, cross-validation | about 2 h | about 20 GPU-hours | measured on a half-A100 slice (3.8 to 4.6 h), scaled |
-| Current code, `precision = "bf16"` (the default on a recent GPU), cross-validation | about 1.45 h | about 14.5 GPU-hours | projected |
-| Current code, `precision = "bf16"`, `epochs = 2` | about 15 min | about 2.7 GPU-hours | measured on a half-A100 slice (32 min), scaled |
+| Current code, `precision = "bf16"` (the default on a recent GPU), cross-validation | about 30 min | about 5 GPU-hours | projected |
+| Current code, `precision = "bf16"`, `epochs = 2` | about 5 min | about 0.8 GPU-hours | measured on a half-A100 slice (10.5 min), scaled |
+| Same, with `sample.power = 0.25` | about 12 min | about 2 GPU-hours | measured on a half-A100 slice (26 min), scaled |
 
 - **Scaling:** times on half an A100 (a MIG 3g.20gb slice) are divided by
   2.16, the ratio observed for the production code.
+- **Distinct names in a minibatch:** the current code evaluates each distinct name of a
+  minibatch once and weights its loss by the number of times it was drawn. With fused Adam
+  and torch.compile, this made a training step about 3.5 times faster than computing every
+  draw, and changed the list scores by less than a change of seed. (The wru code uses fused
+  Adam on a GPU but not torch.compile; the times in the table include torch.compile.)
+- **Tempered sampling:** with `sample.power = 0.25`, each minibatch has more distinct
+  names, so evaluating them once saves less time. In the national voter file (all five
+  folds of first names replaced), top-1 race accuracy against self-reported race was
+  .8283 / .8504 / .8349 in FL / LA / NC, against .8288 / .8484 / .8334 with the default.
+  The number of first-name clusters that held at least 500 people with a posterior above
+  .8 rose from 39 to 42.
 - **Surnames:** the surname times are projected from first names. A bf16 step
   costs about the same for either field.
 - **Memory:** the surname embeddings (13.3 GB in float16) need a 40 GB GPU.

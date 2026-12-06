@@ -18,6 +18,7 @@ lbisg_control(
   sampling = c("people", "names"),
   precision = c("auto", "fp32", "tf32", "bf16"),
   ema = NULL,
+  sample.power = 1,
   seed = 42,
   lambda = 0,
   gamma = 0,
@@ -27,7 +28,11 @@ lbisg_control(
   embedding.model = "intfloat/multilingual-e5-large",
   save.models = NULL,
   keep.scores = FALSE,
-  cluster.method = c("auto", "minibatch", "faiss", "emeans")
+  cluster.method = c("auto", "minibatch", "faiss", "emeans"),
+  list.method = c("mlp", "ridge"),
+  ridge.features = NULL,
+  ridge.power = 0.5,
+  ridge.lambdas = NULL
 )
 }
 \arguments{
@@ -98,6 +103,14 @@ produce the scores. With 3 epochs, averaging halved the variation of the
 list scores across seeds in the national voter file. With fewer epochs, it
 changes the scores, because the average then includes early weights.}
 
+\item{sample.power}{With \code{sampling = "people"}, names are drawn with
+probability proportional to the number of people with each name raised to
+this power. The default of 1 is the fit on individual people; smaller
+values give rare names more weight. In the national voter file,
+\code{sample.power = 0.25} gave race predictions as accurate as the
+default and more distinguishable name clusters, at about 2.5 times the
+training time.}
+
 \item{seed}{Random seed.}
 
 \item{lambda}{For a sensitivity analysis of the estimated geographic prior,
@@ -159,6 +172,34 @@ and better separates clusters of rare names; it requires the e-means code
 of faiss (\code{contrib/e_means}), which is not in the released faiss
 packages: set the environment variable \code{WRU_EMEANS_PATH} to the
 \code{contrib} directory of a faiss source checkout.}
+
+\item{list.method}{Estimator of the list scores. \code{"mlp"} (the
+default) fits a small neural network for each list
+(\code{max.epochs}, \code{epochs}, \code{batch.size}, \code{sampling},
+\code{sample.power}, \code{precision} and \code{ema} apply).
+\code{"ridge"} fits one ridge regression of all the lists on random
+features of the embeddings, with the penalty chosen by cross-validation
+and a logistic calibration for each list (\code{ridge.features},
+\code{ridge.power} and \code{ridge.lambdas} apply). In the national voter
+file, ridge was about four times faster on a GPU and needs no GPU for
+moderate files. With \code{ridge.power = 0.5}, its race predictions
+were about 0.002 less accurate than the networks' (top-1 against
+self-reported race), and it separated more groups of names. In the 1930
+full-count census, it predicted country of origin from names slightly
+better than the networks. Models fit with \code{"ridge"} cannot yet be
+saved with \code{save.models}.}
+
+\item{ridge.features}{Number of random features for \code{list.method =
+  "ridge"} (\code{NULL}: 8,192, or the number of distinct names if fewer).
+Time and memory grow with the square of this number.}
+
+\item{ridge.power}{Each name is weighted in the ridge regression by its
+number of people raised to this power: 1 is a fit on people, 0 counts
+each name once. Smaller values give rare names more weight.}
+
+\item{ridge.lambdas}{Candidate penalties of the ridge regression, relative
+to the mean diagonal of the cross-product of the features (\code{NULL}:
+\code{10^(-5:2)}).}
 }
 \value{
 A named list.

@@ -247,6 +247,13 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #'   produce the scores. With 3 epochs, averaging halved the variation of the
 #'   list scores across seeds in the national voter file. With fewer epochs, it
 #'   changes the scores, because the average then includes early weights.
+#' @param sample.power With \code{sampling = "people"}, names are drawn with
+#'   probability proportional to the number of people with each name raised to
+#'   this power. The default of 1 is the fit on individual people; smaller
+#'   values give rare names more weight. In the national voter file,
+#'   \code{sample.power = 0.25} gave race predictions as accurate as the
+#'   default and more distinguishable name clusters, at about 2.5 times the
+#'   training time.
 #' @param seed Random seed.
 #' @param lambda For a sensitivity analysis of the estimated geographic prior,
 #'   the assumed rate at which members of one group have a name on the list
@@ -283,6 +290,30 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #'   names and saved together in this file, which can be passed to
 #'   \code{\link{lbisg}} as \code{pretrained} in later runs. The directory is
 #'   created if it does not exist.
+#' @param list.method Estimator of the list scores. \code{"mlp"} (the
+#'   default) fits a small neural network for each list
+#'   (\code{max.epochs}, \code{epochs}, \code{batch.size}, \code{sampling},
+#'   \code{sample.power}, \code{precision} and \code{ema} apply).
+#'   \code{"ridge"} fits one ridge regression of all the lists on random
+#'   features of the embeddings, with the penalty chosen by cross-validation
+#'   and a logistic calibration for each list (\code{ridge.features},
+#'   \code{ridge.power} and \code{ridge.lambdas} apply). In the national voter
+#'   file, ridge was about four times faster on a GPU and needs no GPU for
+#'   moderate files. With \code{ridge.power = 0.5}, its race predictions
+#'   were about 0.002 less accurate than the networks' (top-1 against
+#'   self-reported race), and it separated more groups of names. In the 1930
+#'   full-count census, it predicted country of origin from names slightly
+#'   better than the networks. Models fit with \code{"ridge"} cannot yet be
+#'   saved with \code{save.models}.
+#' @param ridge.features Number of random features for \code{list.method =
+#'   "ridge"} (\code{NULL}: 8,192, or the number of distinct names if fewer).
+#'   Time and memory grow with the square of this number.
+#' @param ridge.power Each name is weighted in the ridge regression by its
+#'   number of people raised to this power: 1 is a fit on people, 0 counts
+#'   each name once. Smaller values give rare names more weight.
+#' @param ridge.lambdas Candidate penalties of the ridge regression, relative
+#'   to the mean diagonal of the cross-product of the features (\code{NULL}:
+#'   \code{10^(-5:2)}).
 #' @param cluster.method Implementation of \eqn{k}-means for the clusters of
 #'   list scores. \code{"auto"} (the default) uses e-means when it is
 #'   available and mini-batch \eqn{k}-means otherwise; the method used is
@@ -307,13 +338,34 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
                           batch.size = NULL, epochs = NULL,
                           sampling = c("people", "names"),
                           precision = c("auto", "fp32", "tf32", "bf16"),
-                          ema = NULL, seed = 42, lambda = 0,
+                          ema = NULL, sample.power = 1, seed = 42,
+                          lambda = 0,
                           gamma = 0, exhaustive = FALSE,
                           shrink = 0, shrink.grid = NULL,
                           embedding.model = "intfloat/multilingual-e5-large",
                           save.models = NULL, keep.scores = FALSE,
                           cluster.method = c("auto", "minibatch", "faiss",
-                                             "emeans")) {
+                                             "emeans"),
+                          list.method = c("mlp", "ridge"),
+                          ridge.features = NULL, ridge.power = 0.5,
+                          ridge.lambdas = NULL) {
+  list.method <- match.arg(list.method)
+  if (!(is.numeric(ridge.power) && length(ridge.power) == 1 &&
+        ridge.power >= 0 && ridge.power <= 1)) {
+    stop("'ridge.power' must be a number in [0, 1].")
+  }
+  if (!is.null(ridge.features) && !(length(ridge.features) == 1 &&
+                                    ridge.features >= 1)) {
+    stop("'ridge.features' must be NULL or a positive integer.")
+  }
+  if (!is.null(ridge.lambdas) && !(is.numeric(ridge.lambdas) &&
+                                   length(ridge.lambdas) >= 1 &&
+                                   all(ridge.lambdas > 0))) {
+    stop("'ridge.lambdas' must be NULL or positive numbers.")
+  }
+  if (list.method == "ridge" && !is.null(save.models)) {
+    stop("'save.models' is available for list.method = \"mlp\" only.")
+  }
   K.method <- match.arg(K.method)
   cluster.method <- match.arg(cluster.method)
   sampling <- match.arg(sampling)
@@ -321,6 +373,13 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
   if (!is.null(ema) && !(is.numeric(ema) && length(ema) == 1 && ema > 0 &&
                          ema < 1)) {
     stop("'ema' must be NULL or a number in (0, 1).")
+  }
+  if (!(is.numeric(sample.power) && length(sample.power) == 1 &&
+        sample.power >= 0 && sample.power <= 1)) {
+    stop("'sample.power' must be a number in [0, 1].")
+  }
+  if (sampling == "names" && sample.power != 1) {
+    stop("'sample.power' applies to sampling = \"people\" only.")
   }
   if (!is.null(epochs) && !(length(epochs) == 1 && epochs >= 1)) {
     stop("'epochs' must be NULL or a positive integer.")
@@ -342,10 +401,12 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
     split.seed = split.seed, geo.folds = geo.folds, K.grid = K.grid,
     max.epochs = max.epochs, patience = patience, batch.size = batch.size,
     epochs = epochs, sampling = sampling, precision = precision, ema = ema,
-    seed = seed, lambda = lambda, gamma = gamma, exhaustive = exhaustive,
+    sample.power = sample.power, seed = seed, lambda = lambda, gamma = gamma, exhaustive = exhaustive,
     shrink = shrink, shrink.grid = shrink.grid,
     embedding.model = embedding.model, save.models = save.models,
-    keep.scores = keep.scores, cluster.method = cluster.method
+    keep.scores = keep.scores, cluster.method = cluster.method,
+    list.method = list.method, ridge.features = ridge.features,
+    ridge.power = ridge.power, ridge.lambdas = ridge.lambdas
   )
 }
 
@@ -563,6 +624,8 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
     sampling = control$sampling,
     precision = control$precision,
     ema = if (is.null(control$ema)) NULL else as.numeric(control$ema),
+    sample_power = if (is.null(control$sample.power)) 1 else
+      as.numeric(control$sample.power),
     verbose = verbose,
     k_method = control$K.method,
     val_frac = as.numeric(control$val.frac),
@@ -572,7 +635,14 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
     embedding = lbisg_transformer(control$embedding.model),
     shrink = lbisg_shrink_args(control)$shrink,
     shrink_grid = lbisg_shrink_args(control)$shrink_grid,
-    cluster_method = control$cluster.method
+    cluster_method = control$cluster.method,
+    list_method = if (is.null(control$list.method)) "mlp" else
+      control$list.method,
+    ridge_features = lbisg_int_or_null(control$ridge.features),
+    ridge_power = if (is.null(control$ridge.power)) 0.5 else
+      as.numeric(control$ridge.power),
+    ridge_lambdas = if (is.null(control$ridge.lambdas)) NULL else
+      as.list(as.numeric(control$ridge.lambdas))
   )
 
   cv <- lbisg_curves(res)
@@ -767,7 +837,8 @@ lbisg_train_lists <- function(lists, file, max.epochs = 100, patience = 100,
 #'   file with models for several fields.
 #' @param epochs Number of training epochs. The default of \code{NULL} uses
 #'   the number with which the saved models were fit.
-#' @param batch.size,seed,precision,ema As in \code{\link{lbisg_control}}.
+#' @param batch.size,seed,precision,ema,sample.power As in
+#'   \code{\link{lbisg_control}}.
 #' @param embedding.model Sentence-transformer for the name embeddings; use the
 #'   model with which the saved models were fit.
 #' @param verbose Print progress.
@@ -782,7 +853,7 @@ lbisg_add_lists <- function(file, lists, names, out = file,
                             field = c("surname", "first"), epochs = NULL,
                             batch.size = NULL, seed = 42,
                             precision = c("auto", "fp32", "tf32", "bf16"),
-                            ema = NULL,
+                            ema = NULL, sample.power = 1,
                             embedding.model =
                               "intfloat/multilingual-e5-large",
                             verbose = TRUE) {
@@ -814,7 +885,7 @@ lbisg_add_lists <- function(file, lists, names, out = file,
     epochs = lbisg_int_or_null(epochs),
     batch_size = lbisg_int_or_null(batch.size), seed = as.integer(seed),
     precision = precision, ema = if (is.null(ema)) NULL else as.numeric(ema),
-    verbose = verbose
+    sample_power = as.numeric(sample.power), verbose = verbose
   )
   invisible(out)
 }

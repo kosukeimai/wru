@@ -77,6 +77,43 @@ def test_list_scores_oof_learns_the_lists() -> None:
         assert scores[on, col].mean() > scores[~on, col].mean() + 0.2
 
 
+@pytest.mark.parametrize("power", [0.0, 0.5, 1.0])
+def test_ridge_scores_oof_learns_the_lists(power: float) -> None:
+    emb, onmat, counts = separable_names()
+    scores, info = lb.ridge_scores_oof(emb, onmat, counts, J=3,
+                                       n_features=256, weight_power=power,
+                                       verbose=False)
+    assert scores.shape == onmat.shape
+    assert np.all((scores > 0) & (scores < 1))
+    assert sorted(info) == [0, 1, 2]
+    assert all(info[k]["selected_lambda"] in lb.RIDGE_LAMBDAS for k in info)
+    for col in range(2):
+        on = onmat[:, col] == 1
+        assert scores[on, col].mean() > scores[~on, col].mean() + 0.2
+
+
+def test_ridge_scores_oof_never_sees_the_scored_names_labels() -> None:
+    emb, onmat, counts = separable_names(n=200)
+    fold = lb.name_folds(counts, 3, 2026)
+    a, _ = lb.ridge_scores_oof(emb, onmat, counts, J=3, n_features=64,
+                               verbose=False)
+    flipped = onmat.copy()
+    flipped[fold == 0] = 1 - flipped[fold == 0]
+    b, _ = lb.ridge_scores_oof(emb, flipped, counts, J=3, n_features=64,
+                               verbose=False)
+    np.testing.assert_allclose(a[fold == 0], b[fold == 0], rtol=1e-5,
+                               atol=1e-6)
+
+
+def test_ridge_platt_handles_a_list_without_members() -> None:
+    emb, onmat, counts = separable_names(n=200)
+    onmat = np.column_stack([onmat, np.zeros(len(onmat))])
+    onmat[0, 2] = 1
+    scores, _ = lb.ridge_scores_oof(emb, onmat, counts, J=3, n_features=64,
+                                    verbose=False)
+    assert np.isfinite(scores).all()
+    assert scores[:, 2].max() < 0.5
+
 def test_list_scores_oof_never_sees_the_scored_names_labels() -> None:
     """Changing the labels in fold 0 does not change the scores in fold 0."""
     emb, onmat, counts = separable_names(n=200)
@@ -120,6 +157,18 @@ def test_list_trainer_samples_people_in_proportion_to_counts() -> None:
     freq = np.bincount(drawn, minlength=len(counts)) / len(drawn)
     assert np.corrcoef(freq, counts / counts.sum())[0, 1] > 0.8
 
+
+def test_sample_power_tempers_the_sampling_probabilities() -> None:
+    emb, onmat, counts = separable_names()
+    tr = trainer(emb, onmat, counts, sample_power=0.25)
+    assert tr.steps == int(np.ceil(counts.sum() / 64))
+    p = np.diff(tr.cdf.numpy(), prepend=0.0)
+    q = counts ** 0.25
+    np.testing.assert_allclose(p, q / q.sum(), rtol=1e-10)
+    with pytest.raises(ValueError):
+        trainer(emb, onmat, counts, sampling="names", sample_power=0.5)
+    with pytest.raises(ValueError):
+        trainer(emb, onmat, counts, sample_power=1.5)
 
 def test_stacked_lists_equal_separate_networks() -> None:
     """The stacked networks are the _make_net() networks of the same seed."""
@@ -460,6 +509,16 @@ def test_lbisg_field_runs_end_to_end(sim_small: dict[str, Any]) -> None:
                            sim_small["prior"], K=4, n_folds=3,
                            max_epochs=2, batch_size=64, verbose=False)
     assert fixed["K"] == 4 and fixed["Q"] is None
+    ridge = lb.lbisg_field(emb, idx, onmat, sim_small["geo"],
+                           sim_small["prior"], K=4, n_folds=3,
+                           list_method="ridge", ridge_features=32,
+                           verbose=False)
+    assert ridge["posterior"].shape == sim_small["prior"].shape
+    assert np.isfinite(ridge["posterior"]).all()
+    with pytest.raises(ValueError, match="mlp"):
+        lb.lbisg_field(emb, idx, onmat, sim_small["geo"], sim_small["prior"],
+                       K=4, n_folds=3, list_method="ridge", keep_model=True,
+                       verbose=False)
 
 
 def test_combine_fields_divides_out_the_repeated_prior() -> None:

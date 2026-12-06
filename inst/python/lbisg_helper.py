@@ -223,6 +223,11 @@ class ListTrainer:
     people. The loss is the mean binary cross-entropy over the minibatch and
     the lists, minimised by Adam (learning rate 1e-3, weight decay 1e-5).
 
+    With sampling="people" and `sample_power` below 1, names are drawn with
+    probability proportional to (number of people) ** sample_power instead,
+    which gives rare names more weight; the number of minibatches per epoch is
+    unchanged.
+
     With `ema`, an exponential moving average of the weights, with decay
     min(ema, (1 + t) / (10 + t)) at step t, is kept, and the averaged weights
     are used for the held-out loss and the scores.
@@ -238,14 +243,21 @@ class ListTrainer:
         precision: "auto" (bf16 on a GPU that supports it, otherwise fp32),
             "fp32", "tf32" or "bf16".
         ema: decay of the moving average of the weights, or None.
+        sample_power: power of the number of people in the sampling
+            probabilities (sampling="people" only).
     """
 
     def __init__(self, X: torch.Tensor, Y: torch.Tensor, W: torch.Tensor,
                  train: IntArray, seed: int, batch_size: int,
                  sampling: str = "people", precision: str = "auto",
-                 ema: float | None = None) -> None:
+                 ema: float | None = None,
+                 sample_power: float = 1.0) -> None:
         if sampling not in SAMPLINGS:
             raise ValueError(f"sampling must be one of {SAMPLINGS}")
+        if not 0 <= sample_power <= 1:
+            raise ValueError("sample_power must be in [0, 1]")
+        if sampling == "names" and sample_power != 1:
+            raise ValueError('sample_power applies to sampling="people" only')
         if ema is not None and not 0 < ema < 1:
             raise ValueError("ema must be in (0, 1)")
         self.X, self.Y, self.W = X, Y, W
@@ -258,19 +270,18 @@ class ListTrainer:
         self.gen.manual_seed(int(seed))
         self.model.gen = self.gen
         self.opt = torch.optim.Adam(self.model.parameters(), 1e-3,
-                                    weight_decay=1e-5)
+                                    weight_decay=1e-5,
+                                    fused=self.device.type == "cuda")
         self.bce = nn.BCEWithLogitsLoss(reduction="none")
         self.train_idx = torch.as_tensor(np.asarray(train, np.int64),
                                          device=self.device)
         w = W[self.train_idx].double()
-        self.cdf = torch.cumsum(w / w.sum(), 0)
+        p = w if sample_power == 1 else w ** float(sample_power)
+        self.cdf = torch.cumsum(p / p.sum(), 0)
         n_people = float(w.sum())
         self.steps = (int(np.ceil(n_people / self.batch))
                       if sampling == "people"
                       else int(np.ceil(len(train) / self.batch)))
-        # Layer 1 is evaluated once per distinct name in a minibatch, except
-        # in bf16, where the products are cheap enough that this does not pay.
-        self.dedup = sampling == "people" and self.precision != "bf16"
         self.t = 0
         self.shadow = ([p.detach().clone() for p in self.model.parameters()]
                        if ema is not None else None)
@@ -300,15 +311,24 @@ class ListTrainer:
             # minibatch only: autocast caches its casts of the weights until
             # the context exits, so a context around several optimizer steps
             # would reuse stale weights.
-            with _precision(self.precision, self.device):
-                if self.dedup:
-                    uq, inv = torch.unique(i, return_inverse=True)
-                    out = m(self.X[uq].float(), inv)
-                else:
+            if w is None:
+                # With sampling="people", each distinct name in the minibatch
+                # is evaluated once and its loss is weighted by the number of
+                # times that it was drawn. The expected loss is that of the
+                # minibatch of draws; only the dropout masks of repeated draws
+                # are shared. In the national voter file, this was about three
+                # times faster and changed the list scores by less than a
+                # change of seed.
+                uq, cnt = torch.unique(i, return_counts=True)
+                with _precision(self.precision, self.device):
+                    out = m(self.X[uq].float())
+                loss = self.bce(out.float(), self.Y[uq].float())
+                loss = (loss * cnt[:, None]).sum() / (len(i) * loss.shape[1])
+            else:
+                with _precision(self.precision, self.device):
                     out = m(self.X[i].float())
-            loss = self.bce(out.float(), self.Y[i].float())
-            loss = (loss * w[:, None]).mean() if w is not None \
-                else loss.mean()
+                loss = self.bce(out.float(), self.Y[i].float())
+                loss = (loss * w[:, None]).mean()
             self.opt.zero_grad(set_to_none=True)
             loss.backward()
             self.opt.step()
@@ -432,7 +452,7 @@ def list_scores_oof(
         batch_size: int | None = None, seed: int = 42, fold_seed: int = 2026,
         verbose: bool = True, epochs: int | None = None,
         sampling: str = "people", precision: str = "auto",
-        ema: float | None = None,
+        ema: float | None = None, sample_power: float = 1.0,
 ) -> tuple[npt.NDArray[np.float32], dict[int, dict[str, Any]]]:
     """Out-of-fold list scores for the distinct names.
 
@@ -460,7 +480,7 @@ def list_scores_oof(
         fold_seed: seed for the name folds.
         verbose: print progress.
         epochs: a fixed number of epochs, in place of the cross-validation.
-        sampling, precision, ema: see ListTrainer.
+        sampling, precision, ema, sample_power: see ListTrainer.
 
     Returns:
         (scores, info): scores is an (n_names, L) array of P(L_l = 1 | name).
@@ -478,7 +498,7 @@ def list_scores_oof(
     _log(verbose, f"  list models: batch size {batch_size}, precision "
                   f"{resolve_precision(precision, device)}")
     kw = dict(batch_size=batch_size, sampling=sampling, precision=precision,
-              ema=ema)
+              ema=ema, sample_power=sample_power)
 
     for k in range(J):
         if epochs is None:
@@ -504,6 +524,223 @@ def list_scores_oof(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+    assert np.isfinite(scores).all()
+    return scores, info
+
+
+RIDGE_LAMBDAS = (1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
+RIDGE_CHUNK = 16384
+
+
+class _RidgeFeatures:
+    """Random ReLU features z(x) = [1, ReLU(W'(x - m) / s + b)] of the
+    embeddings, with W ~ N(0, 1/D), b ~ N(0, 1), m the people-weighted mean
+    and s the overall people-weighted standard deviation of the embeddings;
+    with `linear`, the standardized embeddings (x - m) / s are appended."""
+
+    def __init__(self, X: torch.Tensor, w: torch.Tensor, H: int,
+                 seed: int, linear: bool = False) -> None:
+        self.X = X
+        self.linear = linear
+        self.dim = 1 + H + (X.shape[1] if linear else 0)
+        dev = X.device
+        D = X.shape[1]
+        m = torch.zeros(D, dtype=torch.float64, device=dev)
+        for s in range(0, len(X), RIDGE_CHUNK):
+            m += (X[s:s + RIDGE_CHUNK].double()
+                  * w[s:s + RIDGE_CHUNK, None]).sum(0)
+        m /= w.sum()
+        ss = torch.zeros((), dtype=torch.float64, device=dev)
+        for s in range(0, len(X), RIDGE_CHUNK):
+            x = X[s:s + RIDGE_CHUNK].double() - m
+            ss += ((x ** 2).sum(1) * w[s:s + RIDGE_CHUNK]).sum()
+        self.sd = float((ss / w.sum() / D) ** 0.5)
+        self.m = m.float()
+        g = torch.Generator(device="cpu")
+        g.manual_seed(int(seed))
+        self.W = (torch.randn(D, H, generator=g) / D ** 0.5).to(dev)
+        self.b = torch.randn(H, generator=g).to(dev)
+
+    def __call__(self, rows: torch.Tensor) -> torch.Tensor:
+        x = (self.X[rows].float() - self.m) / self.sd
+        z = torch.relu(x @ self.W + self.b)
+        parts = [torch.ones(len(rows), 1, device=z.device), z]
+        if self.linear:
+            parts.append(x)
+        return torch.cat(parts, 1)
+
+
+def _weighted_ap(pred: torch.Tensor, y: torch.Tensor,
+                 w: torch.Tensor) -> float:
+    """Mean over lists (with a member among the rows) of the people-weighted
+    average precision of `pred` for the 0/1 membership `y`."""
+    order = torch.argsort(pred, 0, descending=True)
+    yo = y.gather(0, order)
+    wo = w[order]
+    tp = torch.cumsum(yo * wo, 0)
+    tot = torch.cumsum(wo, 0)
+    pos = tp[-1]
+    ap = ((yo * wo) * (tp / tot)).sum(0) / pos.clamp_min(1e-12)
+    ok = pos > 0
+    return float(ap[ok].mean()) if bool(ok.any()) else float("nan")
+
+
+def _platt(pred: torch.Tensor, y: torch.Tensor, w: torch.Tensor,
+           iters: int = 50) -> Any:
+    """Per-list people-weighted logistic regression of membership on the
+    standardized prediction (Newton's method). Returns the map from
+    predictions to probabilities."""
+    ww = w[:, None]
+    sw = ww.sum()
+    mu = (pred * ww).sum(0) / sw
+    sdp = ((((pred - mu) ** 2) * ww).sum(0) / sw).sqrt().clamp_min(1e-12)
+    q = ((pred - mu) / sdp).double()
+    yd, wd = y.double(), ww.double()
+    L = pred.shape[1]
+    a = torch.zeros(L, dtype=torch.float64, device=pred.device)
+    b = torch.ones(L, dtype=torch.float64, device=pred.device)
+    for _ in range(iters):
+        s = torch.sigmoid(a + b * q)
+        r = (yd - s) * wd
+        v = s * (1 - s) * wd + 1e-12
+        g0, g1 = r.sum(0), (r * q).sum(0)
+        h00, h01, h11 = v.sum(0), (v * q).sum(0), (v * q * q).sum(0)
+        det = (h00 * h11 - h01 ** 2).clamp_min(1e-300)
+        a = a + (h11 * g0 - h01 * g1) / det
+        b = b + (h00 * g1 - h01 * g0) / det
+    # A list with no member among the calibration rows gets a constant
+    # probability of half a person over the rows' people.
+    none = (yd * wd).sum(0) == 0
+    bad = none | ~torch.isfinite(a) | ~torch.isfinite(b)
+    a0 = torch.logit(torch.as_tensor(0.5 / float(sw), dtype=torch.float64))
+    a = torch.where(bad, a0.to(a.device), a)
+    b = torch.where(bad, torch.zeros_like(b), b)
+    A, B = a.float(), b.float()
+    return lambda p: torch.sigmoid(A + B * (p - mu) / sdp)
+
+
+def ridge_scores_oof(
+        emb: npt.ArrayLike, onmat: npt.ArrayLike, counts: npt.ArrayLike,
+        J: int = 5, n_features: int | None = None,
+        weight_power: float = 0.5,
+        lambdas: Sequence[float] | None = None, seed: int = 42,
+        fold_seed: int = 2026, verbose: bool = True, linear: bool = False,
+) -> tuple[npt.NDArray[np.float32], dict[int, dict[str, Any]]]:
+    """Out-of-fold list scores from a random-feature ridge regression.
+
+    An alternative to the neural networks of list_scores_oof(), with the same
+    name folds. The embeddings are mapped to `n_features` random ReLU
+    features (_RidgeFeatures), and one ridge regression of the 0/1 list
+    memberships on the features is fit for all lists at once, with each name
+    weighted by (number of people) ** weight_power. For each fold k, the
+    penalty (relative to trace(Z'WZ) / P, the intercept unpenalized) is the
+    value in `lambdas` with the highest mean people-weighted average
+    precision over the inner folds j != k; the predictions of the model fit
+    on all folds except k are then mapped to probabilities by a per-list
+    logistic (Platt) calibration fit to the inner out-of-fold predictions.
+    The cross-products Z'WZ and Z'WY are accumulated once per fold, so each
+    fit is a single linear solve.
+
+    In the national voter file, this took about 2 to 3 minutes per fold on
+    half an A100 (first names), against about 10 minutes for the networks
+    with epochs=2. With weight_power below 1, it was more accurate than the
+    networks for names with few people.
+
+    Args:
+        emb: (n_names, D) name embeddings.
+        onmat: (n_names, L) 0/1 list membership of each name.
+        counts: (n_names,) number of people with each name.
+        J: number of name folds.
+        n_features: number of random features (None: 8,192, or the number of
+            names if fewer).
+        weight_power: power of the number of people in the regression
+            weights (1: a fit on people; 0: each name counts once).
+        lambdas: candidate penalties (None: 1e-5 to 100 by factors of 10).
+        seed: seed for the random features.
+        fold_seed: seed for the name folds.
+        verbose: print progress.
+        linear: also include the standardized embeddings as features.
+
+    Returns:
+        (scores, info) as in list_scores_oof(); info gives, for each fold,
+        the selected penalty and the inner average precision of each
+        candidate.
+    """
+    if not 0 <= weight_power <= 1:
+        raise ValueError("weight_power must be in [0, 1]")
+    lambdas = [float(v) for v in (lambdas or RIDGE_LAMBDAS)]
+    if not lambdas or min(lambdas) <= 0:
+        raise ValueError("lambdas must be positive")
+    device = _device()
+    X, Y, W = _tensors(emb, onmat, counts, device)
+    Y = Y.float()
+    W = W.double()
+    n, L = Y.shape
+    H = int(n_features) if n_features is not None else min(8192, n)
+    if H < 1:
+        raise ValueError("n_features must be positive")
+    fold = name_folds(counts, J, fold_seed)
+    test = [torch.as_tensor(np.flatnonzero(fold == j), device=device)
+            for j in range(J)]
+    feats = _RidgeFeatures(X, W, H, seed, linear)
+    P = feats.dim
+    wg = (W ** float(weight_power)).float()
+    Wf = W.float()
+    _log(verbose, f"  list scores: random-feature ridge, {H} features, "
+                  f"weight power {weight_power:g}, on {device.type}")
+
+    G = torch.zeros(J, P, P, dtype=torch.float64, device=device)
+    B = torch.zeros(J, P, L, dtype=torch.float64, device=device)
+    for j in range(J):
+        for s in range(0, len(test[j]), RIDGE_CHUNK):
+            r = test[j][s:s + RIDGE_CHUNK]
+            z = feats(r)
+            zw = z * wg[r, None]
+            G[j] += (zw.T @ z).double()
+            B[j] += (zw.T @ Y[r]).double()
+
+    def solve(excl: set[int], lam: float) -> torch.Tensor:
+        keep = [j for j in range(J) if j not in excl]
+        Gs = G[keep].sum(0)
+        Bs = B[keep].sum(0)
+        reg = lam * float(torch.trace(Gs)) / P
+        Gs.diagonal().add_(reg)
+        Gs[0, 0] -= reg
+        return torch.linalg.solve(Gs, Bs).float()
+
+    def predict(beta: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(len(rows), L, device=device)
+        for s in range(0, len(rows), RIDGE_CHUNK):
+            out[s:s + RIDGE_CHUNK] = feats(rows[s:s + RIDGE_CHUNK]) @ beta
+        return out
+
+    scores = np.full((n, L), np.nan, np.float32)
+    info: dict[int, dict[str, Any]] = {}
+    for k in range(J):
+        inner = [j for j in range(J) if j != k]
+        ap: dict[float, float] = {}
+        best: tuple[float, list[torch.Tensor]] | None = None
+        for lam in lambdas:
+            preds = [predict(solve({k, j}, lam), test[j]) for j in inner]
+            ap[lam] = float(np.nanmean([
+                _weighted_ap(p, Y[test[j]], Wf[test[j]])
+                for p, j in zip(preds, inner)]))
+            if best is None or ap[lam] > ap[best[0]]:
+                best = (lam, preds)
+        assert best is not None
+        lam = best[0]
+        rows = torch.cat([test[j] for j in inner])
+        cal = _platt(torch.cat(best[1]), Y[rows], Wf[rows])
+        del best
+        pk = cal(predict(solve({k}, lam), test[k])).clamp(1e-7, 1 - 1e-7)
+        scores[test[k].cpu().numpy()] = pk.cpu().numpy()
+        info[k] = dict(selected_epochs=None, selected_lambda=lam,
+                       inner_ap=ap)
+        _log(verbose, f"  list scores: fold {k + 1} of {J}, "
+                      f"penalty {lam:g}")
+    del G, B
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     assert np.isfinite(scores).all()
     return scores, info
 
@@ -556,7 +793,8 @@ def fit_list_model(emb: npt.ArrayLike, onmat: npt.ArrayLike,
                    embedding: str = "intfloat/multilingual-e5-large",
                    verbose: bool = True, sampling: str = "people",
                    precision: str = "auto",
-                   ema: float | None = None) -> dict[str, Any]:
+                   ema: float | None = None,
+                   sample_power: float = 1.0) -> dict[str, Any]:
     """Fit the list models on all names and save them for pretrained_scores().
 
     With `epochs` None, the number of epochs minimizes the mean held-out loss
@@ -567,7 +805,7 @@ def fit_list_model(emb: npt.ArrayLike, onmat: npt.ArrayLike,
 
     Args:
         batch_size: minibatch size, in names (None: resolve_batch_size()).
-        sampling, precision, ema: see ListTrainer.
+        sampling, precision, ema, sample_power: see ListTrainer.
 
     Returns:
         dict with the number of epochs and the cross-validation curve.
@@ -577,7 +815,7 @@ def fit_list_model(emb: npt.ArrayLike, onmat: npt.ArrayLike,
     n_lists = Y.shape[1]
     batch_size = resolve_batch_size(batch_size, _draws(counts, sampling, 1.0))
     kw = dict(batch_size=batch_size, sampling=sampling, precision=precision,
-              ema=ema)
+              ema=ema, sample_power=sample_power)
     curve: list[float] = []
     if epochs is None:
         fold = name_folds(counts, J, fold_seed)
@@ -606,7 +844,7 @@ def add_list_models(path: str, emb: npt.ArrayLike, onmat: npt.ArrayLike,
                     epochs: int | None = None,
                     batch_size: int | None = None, seed: int = 42,
                     sampling: str = "people", precision: str = "auto",
-                    ema: float | None = None,
+                    ema: float | None = None, sample_power: float = 1.0,
                     verbose: bool = True) -> dict[str, Any]:
     """Add networks for new lists to saved list models.
 
@@ -627,7 +865,8 @@ def add_list_models(path: str, emb: npt.ArrayLike, onmat: npt.ArrayLike,
         field: name field to extend in a file with several fields.
         epochs: number of epochs (None: the number stored with the saved
             models, or 2).
-        batch_size, seed, sampling, precision, ema: see fit_list_model().
+        batch_size, seed, sampling, precision, ema, sample_power: see
+            fit_list_model().
 
     Returns:
         dict with the number of epochs and the list identifiers of the
@@ -655,7 +894,8 @@ def add_list_models(path: str, emb: npt.ArrayLike, onmat: npt.ArrayLike,
     res = fit_list_model(emb, onmat, counts, groups, None, epochs=epochs,
                          batch_size=batch_size, seed=seed,
                          embedding=old.get("embedding", ""), verbose=False,
-                         sampling=sampling, precision=precision, ema=ema)
+                         sampling=sampling, precision=precision, ema=ema,
+                         sample_power=sample_power)
     new = res["state"]
     merged = dict(old)
     merged["state"] = {k: (torch.cat([old["state"][k], new["state"][k]])
@@ -1101,6 +1341,10 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
                 cluster_method: str = "auto",
                 epochs: int | None = None, sampling: str = "people",
                 precision: str = "auto", ema: float | None = None,
+                sample_power: float = 1.0, list_method: str = "mlp",
+                ridge_features: int | None = None,
+                ridge_power: float = 0.5,
+                ridge_lambdas: Sequence[float] | None = None,
                 ) -> dict[str, Any]:
     """lBISG for one name field.
 
@@ -1120,7 +1364,10 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
         geo_folds_J: number of geographic folds when
             k_method="crossfit".
         max_epochs, patience, batch_size, seed, epochs, sampling,
-            precision, ema: see list_scores_oof().
+            precision, ema, sample_power: see list_scores_oof().
+        list_method: "mlp" (list_scores_oof()) or "ridge"
+            (ridge_scores_oof(), with n_features=ridge_features,
+            weight_power=ridge_power and lambdas=ridge_lambdas).
         verbose: print progress.
         k_method, val_frac, split_seed: see select_K() (method, val_frac,
             split_seed).
@@ -1143,15 +1390,32 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
     remap = np.full(len(emb_unique), -1, np.int64)
     remap[used] = np.arange(len(used))
 
+    if list_method not in ("mlp", "ridge"):
+        raise ValueError('list_method must be "mlp" or "ridge"')
+    if list_method == "ridge" and keep_model:
+        raise ValueError("Saving list models is available for "
+                         'list_method="mlp" only.')
     _log(verbose, f"  fitting list scores on {len(used)} distinct names")
-    scores, info = list_scores_oof(
-        emb_unique[used], np.asarray(onmat_unique)[used],
-        counts[used], J=int(n_folds), max_epochs=int(max_epochs),
-        patience=None if patience is None else int(patience),
-        batch_size=None if batch_size is None else int(batch_size),
-        seed=int(seed), verbose=verbose,
-        epochs=None if epochs is None else int(epochs), sampling=sampling,
-        precision=precision, ema=None if ema is None else float(ema))
+    if list_method == "ridge":
+        scores, info = ridge_scores_oof(
+            emb_unique[used], np.asarray(onmat_unique)[used], counts[used],
+            J=int(n_folds), seed=int(seed), verbose=verbose,
+            n_features=None if ridge_features is None
+            else int(ridge_features),
+            weight_power=float(ridge_power),
+            lambdas=None if ridge_lambdas is None
+            else [float(v) for v in ridge_lambdas])
+    else:
+        scores, info = list_scores_oof(
+            emb_unique[used], np.asarray(onmat_unique)[used],
+            counts[used], J=int(n_folds), max_epochs=int(max_epochs),
+            patience=None if patience is None else int(patience),
+            batch_size=None if batch_size is None else int(batch_size),
+            seed=int(seed), verbose=verbose,
+            epochs=None if epochs is None else int(epochs),
+            sampling=sampling, precision=precision,
+            ema=None if ema is None else float(ema),
+            sample_power=float(sample_power))
     state = None
     if keep_model:
         ep = max(1, int(round(np.mean([info[k]["selected_epochs"]
@@ -1162,7 +1426,8 @@ def lbisg_field(emb_unique: npt.ArrayLike, idx: npt.ArrayLike,
             batch_size=None if batch_size is None else int(batch_size),
             seed=int(seed), embedding=embedding, verbose=verbose,
             sampling=sampling, precision=precision,
-            ema=None if ema is None else float(ema))["state"]
+            ema=None if ema is None else float(ema),
+            sample_power=float(sample_power))["state"]
     res = lbisg_field_scores(scores[remap[idx]], geo, prior, K=K, grid=grid,
                              geo_folds_J=geo_folds_J, verbose=verbose,
                              k_method=k_method, val_frac=val_frac,
