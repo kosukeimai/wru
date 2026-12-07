@@ -580,51 +580,63 @@ class _RidgeFeatures:
 
 
 def _weighted_ap(pred: torch.Tensor, y: torch.Tensor,
-                 w: torch.Tensor) -> float:
+                 w: torch.Tensor, chunk: int = 16) -> float:
     """Mean over lists (with a member among the rows) of the people-weighted
-    average precision of `pred` for the 0/1 membership `y`."""
-    order = torch.argsort(pred, 0, descending=True)
-    yo = y.gather(0, order).float()
-    wo = w[order]
-    tp = torch.cumsum(yo * wo, 0)
-    tot = torch.cumsum(wo, 0)
-    pos = tp[-1]
-    ap = ((yo * wo) * (tp / tot)).sum(0) / pos.clamp_min(1e-12)
-    ok = pos > 0
-    return float(ap[ok].mean()) if bool(ok.any()) else float("nan")
+    average precision of `pred` for the 0/1 membership `y`. Lists are taken
+    `chunk` at a time to bound the memory of the sort."""
+    aps: list[torch.Tensor] = []
+    for c in range(0, pred.shape[1], chunk):
+        p = pred[:, c:c + chunk]
+        order = torch.argsort(p, 0, descending=True)
+        yo = y[:, c:c + chunk].gather(0, order).float()
+        wo = w[order]
+        del order
+        yw = yo * wo
+        tp = torch.cumsum(yw, 0)
+        tot = torch.cumsum(wo, 0)
+        pos = tp[-1]
+        ap = (yw * (tp / tot)).sum(0) / pos.clamp_min(1e-12)
+        aps.append(ap[pos > 0])
+    a = torch.cat(aps)
+    return float(a.mean()) if len(a) else float("nan")
 
 
 def _platt(pred: torch.Tensor, y: torch.Tensor, w: torch.Tensor,
-           iters: int = 50) -> Any:
+           iters: int = 50, chunk: int = 16) -> Any:
     """Per-list people-weighted logistic regression of membership on the
-    standardized prediction (Newton's method). Returns the map from
-    predictions to probabilities."""
+    standardized prediction (Newton's method), `chunk` lists at a time.
+    Returns the map from predictions to probabilities."""
     ww = w[:, None]
     sw = ww.sum()
     mu = (pred * ww).sum(0) / sw
     sdp = ((((pred - mu) ** 2) * ww).sum(0) / sw).sqrt().clamp_min(1e-12)
-    q = ((pred - mu) / sdp).double()
-    yd, wd = y.double(), ww.double()
     L = pred.shape[1]
-    a = torch.zeros(L, dtype=torch.float64, device=pred.device)
-    b = torch.ones(L, dtype=torch.float64, device=pred.device)
-    for _ in range(iters):
-        s = torch.sigmoid(a + b * q)
-        r = (yd - s) * wd
-        v = s * (1 - s) * wd + 1e-12
-        g0, g1 = r.sum(0), (r * q).sum(0)
-        h00, h01, h11 = v.sum(0), (v * q).sum(0), (v * q * q).sum(0)
-        det = (h00 * h11 - h01 ** 2).clamp_min(1e-300)
-        a = a + (h11 * g0 - h01 * g1) / det
-        b = b + (h00 * g1 - h01 * g0) / det
-    # A list with no member among the calibration rows gets a constant
-    # probability of half a person over the rows' people.
-    none = (yd * wd).sum(0) == 0
-    bad = none | ~torch.isfinite(a) | ~torch.isfinite(b)
+    A = torch.zeros(L, dtype=torch.float64, device=pred.device)
+    Bc = torch.ones(L, dtype=torch.float64, device=pred.device)
+    wd = ww.double()
     a0 = torch.logit(torch.as_tensor(0.5 / float(sw), dtype=torch.float64))
-    a = torch.where(bad, a0.to(a.device), a)
-    b = torch.where(bad, torch.zeros_like(b), b)
-    return _Calibration(a.float(), b.float(), mu.float(), sdp.float())
+    for c in range(0, L, chunk):
+        sl = slice(c, c + chunk)
+        q = ((pred[:, sl] - mu[sl]) / sdp[sl]).double()
+        yd = y[:, sl].double()
+        a, b = A[sl].clone(), Bc[sl].clone()
+        for _ in range(iters):
+            s = torch.sigmoid(a + b * q)
+            r = (yd - s) * wd
+            v = s * (1 - s) * wd + 1e-12
+            g0, g1 = r.sum(0), (r * q).sum(0)
+            h00, h01, h11 = v.sum(0), (v * q).sum(0), (v * q * q).sum(0)
+            det = (h00 * h11 - h01 ** 2).clamp_min(1e-300)
+            a = a + (h11 * g0 - h01 * g1) / det
+            b = b + (h00 * g1 - h01 * g0) / det
+        # A list with no member among the calibration rows gets a constant
+        # probability of half a person over the rows' people.
+        none = (yd * wd).sum(0) == 0
+        bad = none | ~torch.isfinite(a) | ~torch.isfinite(b)
+        A[sl] = torch.where(bad, a0.to(a.device), a)
+        Bc[sl] = torch.where(bad, torch.zeros_like(b), b)
+        del q, yd
+    return _Calibration(A.float(), Bc.float(), mu.float(), sdp.float())
 
 
 class _Calibration:

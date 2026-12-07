@@ -141,7 +141,10 @@ E5-large (multilingual), measured on 2010 census surnames. Names are short, abou
 - **Faster, not yet in wru:** on a GPU, half precision with names grouped by
   token length reached about 35,000 names per second, so about 3 minutes for
   6.5 million surnames. It changes the embeddings by fp16 rounding (cosine
-  above 0.9999), so it is not used by default.
+  above 0.9999), so it is not used by default. In the national end-to-end run
+  it embedded the 6.5 million surnames in 6.3 minutes on an A100 (80 GB),
+  tokenizing included, and the 3.3 million first names in 6.1 minutes on half
+  an A100.
 
 ## Adding a list to saved models
 
@@ -149,6 +152,12 @@ E5-large (multilingual), measured on 2010 census surnames. Names are short, abou
 first-name file, one list trained alone took about 1.6 ms per step instead of
 about 300 ms for all lists, so a new list takes about a minute with fixed
 epochs.
+
+For a file of ridge models (`list.method = "ridge"`), the new lists reuse the
+saved random features, penalty and name folds. Their coefficients take one pass
+over the training names and a few linear solves, whatever the number of new
+lists. The result is the same as fitting the old and new lists together at that
+penalty.
 
 ## Sources
 
