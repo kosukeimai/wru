@@ -26,13 +26,15 @@ lbisg_control(
   shrink = 0,
   shrink.grid = NULL,
   embedding.model = "intfloat/multilingual-e5-large",
+  embedding.backend = NULL,
   save.models = NULL,
   keep.scores = FALSE,
   cluster.method = c("auto", "minibatch", "faiss", "emeans"),
   list.method = c("mlp", "ridge"),
   ridge.features = NULL,
   ridge.power = 0.5,
-  ridge.lambdas = NULL
+  ridge.lambdas = NULL,
+  preset = c("default", "fast")
 )
 }
 \arguments{
@@ -148,6 +150,17 @@ is 0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3 and 0.5.}
 any HuggingFace model ID (default E5-Large). No eBISG checkpoint is
 required, because the list models are trained on the supplied lists.}
 
+\item{embedding.backend}{How the names are embedded. \code{NULL} (the
+default) uses the option \code{wru.embedding.backend}, or \code{"auto"}:
+sentence-transformers on a GPU, and fastembed or sentence-transformers
+on the CPU (see \code{ebisg_embed_names}). \code{"fast"} runs the model
+on a GPU in half precision with the names grouped by their number of
+tokens, so that no batch is padded; on 3.3 million first names it took
+under 5 minutes on a third of an A100, with a cosine similarity of at
+least 0.99997 to the embeddings of sentence-transformers. It requires a
+model pooled by the mean of the token embeddings, such as E5, and works
+as \code{"auto"} without a GPU.}
+
 \item{save.models}{Optional path of a file (for example
 \code{"models/my_models.pt"}) to which the list models are saved. After
 the run, the list models of each name field are fit to all the distinct
@@ -203,10 +216,43 @@ each name once. Smaller values give rare names more weight.}
 \item{ridge.lambdas}{Candidate penalties of the ridge regression, relative
 to the mean diagonal of the cross-product of the features (\code{NULL}:
 \code{10^(-5:2)}).}
+
+\item{preset}{\code{"default"} or \code{"fast"}: the set of options to
+start from (see the section Presets).}
 }
 \value{
 A named list.
 }
 \description{
-Control parameters for lBISG
+Options for \code{\link{lbisg}}. A preset sets several options at once
+(see the section Presets); any option given explicitly overrides it.
 }
+\section{Presets}{
+
+\describe{
+\item{\code{preset = "default"}}{Every option at the default shown in
+Usage: embeddings with sentence-transformers
+(\code{embedding.backend = NULL}, i.e. \code{"auto"}), a neural
+network for each list with the number of epochs chosen by
+cross-validation (\code{list.method = "mlp"}, \code{epochs = NULL}),
+and \code{cluster.method = "auto"}.}
+\item{\code{preset = "fast"}}{The setup of the national voter-file fits
+of Chasalow, Dasanaike and Imai (2026):
+\itemize{
+\item \code{embedding.backend = "fast"}: half-precision embeddings
+on a GPU without padding (\code{"auto"} without a GPU);
+\item \code{list.method = "ridge"}, \code{ridge.power = 0.5}: one
+ridge regression of all lists on random features, with names
+weighted by the square root of their number of people;
+\item \code{cluster.method = "auto"}: e-means when it is installed.
+}
+On the national voter file this takes minutes instead of hours for
+the embeddings and list scores, predicts list membership better for
+rare names and short lists, and gives more distinguishable name
+clusters; race predictions were about 0.002 less accurate (top-1
+against self-reported race).}
+}
+Example: \code{lbisg_control(preset = "fast", ridge.power = 0.25)} uses
+the fast preset with a different weighting of rare names.
+}
+

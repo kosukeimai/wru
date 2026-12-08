@@ -38,7 +38,10 @@
 #' @param K Optional number of clusters. If \code{NULL} (default), \eqn{K} is
 #'   selected for each name field by maximizing the held-out criterion
 #'   \eqn{Q(K)}.
-#' @param control A list from \code{\link{lbisg_control}}.
+#' @param control A list from \code{\link{lbisg_control}}. Use
+#'   \code{control = lbisg_control(preset = "fast")} for the faster setup
+#'   (half-precision embeddings, ridge list scores, e-means); the section
+#'   Presets of \code{\link{lbisg_control}} lists the options of each preset.
 #' @param verbose Print progress.
 #' @param pretrained Optional saved list models: the path of a file written
 #'   with \code{lbisg_control(save.models = ...)}, which holds the models of
@@ -73,7 +76,7 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
                   coarse.map = NULL, first.names = NULL, first.lists = NULL,
                   K = NULL, control = lbisg_control(), verbose = TRUE,
                   pretrained = NULL) {
-  control <- utils::modifyList(lbisg_control(), control)
+  control <- lbisg_resolve_control(control)
   ensure_lbisg_python(control$cluster.method)
   n <- length(names)
   if (length(geo) != n) {
@@ -192,6 +195,38 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 
 #' Control parameters for lBISG
 #'
+#' Options for \code{\link{lbisg}}. A preset sets several options at once
+#' (see the section Presets); any option given explicitly overrides it.
+#'
+#' @section Presets:
+#' \describe{
+#'   \item{\code{preset = "default"}}{Every option at the default shown in
+#'     Usage: embeddings with sentence-transformers
+#'     (\code{embedding.backend = NULL}, i.e. \code{"auto"}), a neural
+#'     network for each list with the number of epochs chosen by
+#'     cross-validation (\code{list.method = "mlp"}, \code{epochs = NULL}),
+#'     and \code{cluster.method = "auto"}.}
+#'   \item{\code{preset = "fast"}}{The setup of the national voter-file fits
+#'     of Chasalow, Dasanaike and Imai (2026):
+#'     \itemize{
+#'       \item \code{embedding.backend = "fast"}: half-precision embeddings
+#'         on a GPU without padding (\code{"auto"} without a GPU);
+#'       \item \code{list.method = "ridge"}, \code{ridge.power = 0.5}: one
+#'         ridge regression of all lists on random features, with names
+#'         weighted by the square root of their number of people;
+#'       \item \code{cluster.method = "auto"}: e-means when it is installed.
+#'     }
+#'     On the national voter file this takes minutes instead of hours for
+#'     the embeddings and list scores, predicts list membership better for
+#'     rare names and short lists, and gives more distinguishable name
+#'     clusters; race predictions were about 0.002 less accurate (top-1
+#'     against self-reported race).}
+#' }
+#' Example: \code{lbisg_control(preset = "fast", ridge.power = 0.25)} uses
+#' the fast preset with a different weighting of rare names.
+#'
+#' @param preset \code{"default"} or \code{"fast"}: the set of options to
+#'   start from (see the section Presets).
 #' @param n.folds Number of folds of distinct names. Each name is scored by a
 #'   list model that is trained on the other folds.
 #' @param K.method How geographic units are held out when \eqn{K} is selected.
@@ -284,6 +319,16 @@ lbisg <- function(names, geo, lists = NULL, prior = NULL, coarse.prior = NULL,
 #' @param embedding.model Sentence-transformer used for the name embeddings:
 #'   any HuggingFace model ID (default E5-Large). No eBISG checkpoint is
 #'   required, because the list models are trained on the supplied lists.
+#' @param embedding.backend How the names are embedded. \code{NULL} (the
+#'   default) uses the option \code{wru.embedding.backend}, or \code{"auto"}:
+#'   sentence-transformers on a GPU, and fastembed or sentence-transformers
+#'   on the CPU (see \code{ebisg_embed_names}). \code{"fast"} runs the model
+#'   on a GPU in half precision with the names grouped by their number of
+#'   tokens, so that no batch is padded; on 3.3 million first names it took
+#'   under 5 minutes on a third of an A100, with a cosine similarity of at
+#'   least 0.99997 to the embeddings of sentence-transformers. It requires a
+#'   model pooled by the mean of the token embeddings, such as E5, and works
+#'   as \code{"auto"} without a GPU.
 #' @param save.models Optional path of a file (for example
 #'   \code{"models/my_models.pt"}) to which the list models are saved. After
 #'   the run, the list models of each name field are fit to all the distinct
@@ -346,12 +391,24 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
                           gamma = 0, exhaustive = FALSE,
                           shrink = 0, shrink.grid = NULL,
                           embedding.model = "intfloat/multilingual-e5-large",
+                          embedding.backend = NULL,
                           save.models = NULL, keep.scores = FALSE,
                           cluster.method = c("auto", "minibatch", "faiss",
                                              "emeans"),
                           list.method = c("mlp", "ridge"),
                           ridge.features = NULL, ridge.power = 0.5,
-                          ridge.lambdas = NULL) {
+                          ridge.lambdas = NULL,
+                          preset = c("default", "fast")) {
+  preset <- match.arg(preset)
+  given <- names(match.call())[-1]
+  preset_values <- switch(preset,
+    default = list(),
+    fast = list(list.method = "ridge", ridge.power = 0.5,
+                cluster.method = "auto", embedding.backend = "fast")
+  )
+  for (nm in setdiff(names(preset_values), given)) {
+    assign(nm, preset_values[[nm]])
+  }
   list.method <- match.arg(list.method)
   if (!(is.numeric(ridge.power) && length(ridge.power) == 1 &&
         ridge.power >= 0 && ridge.power <= 1)) {
@@ -392,22 +449,38 @@ lbisg_control <- function(n.folds = 5, K.method = c("split", "crossfit"),
   if (!(val.frac > 0 && val.frac < 1)) {
     stop("'val.frac' must be between 0 and 1.")
   }
+  if (!is.null(embedding.backend) && !(length(embedding.backend) == 1 &&
+      embedding.backend %in% c("auto", "sentence-transformers", "fastembed",
+                               "fast"))) {
+    stop("'embedding.backend' must be NULL, \"auto\", ",
+         "\"sentence-transformers\", \"fastembed\" or \"fast\".")
+  }
   if (!(lambda >= 0 && lambda < 1)) stop("'lambda' must be in [0, 1).")
   if (!(gamma >= 0 && gamma <= lambda)) {
     stop("'gamma' must be between 0 and 'lambda'.")
   }
   list(
+    preset = preset,
     n.folds = n.folds, K.method = K.method, val.frac = val.frac,
     split.seed = split.seed, geo.folds = geo.folds, K.grid = K.grid,
     max.epochs = max.epochs, patience = patience, batch.size = batch.size,
     epochs = epochs, sampling = sampling, precision = precision, ema = ema,
     sample.power = sample.power, seed = seed, lambda = lambda, gamma = gamma, exhaustive = exhaustive,
     shrink = shrink, shrink.grid = shrink.grid,
-    embedding.model = embedding.model, save.models = save.models,
+    embedding.model = embedding.model,
+    embedding.backend = embedding.backend, save.models = save.models,
     keep.scores = keep.scores, cluster.method = cluster.method,
     list.method = list.method, ridge.features = ridge.features,
     ridge.power = ridge.power, ridge.lambdas = ridge.lambdas
   )
+}
+
+
+# A control list from lbisg_control(), or a plain list of its options
+# (including 'preset'), completed with lbisg_control().
+lbisg_resolve_control <- function(control) {
+  if (is.null(control)) control <- list()
+  do.call(lbisg_control, as.list(control))
 }
 
 
@@ -564,7 +637,9 @@ lbisg_fit_field <- function(nm, lst, label, geo_idx, prior, K, control, mod,
   uniq <- unique(nm)
   if (verbose) message("Embedding ", length(uniq), " distinct ", label, "s...")
   emb <- ebisg_embed_names(
-    uniq, transformer = lbisg_transformer(control$embedding.model)
+    uniq, transformer = lbisg_transformer(control$embedding.model),
+    backend = if (is.null(control$embedding.backend))
+      getOption("wru.embedding.backend", "auto") else control$embedding.backend
   )
   if (!is.null(pretrained)) {
     sc <- mod$pretrained_scores(
@@ -1143,9 +1218,7 @@ predict_race_lbisg <- function(
     control = NULL
 ) {
   eth <- c("whi", "bla", "his", "asi", "oth")
-  ctl <- utils::modifyList(
-    lbisg_control(), if (is.null(control)) list() else control
-  )
+  ctl <- lbisg_resolve_control(control)
 
   ## Lists: list(whi = , ...) or list(surname = <lists>, first = <lists>)
   first.lists <- NULL

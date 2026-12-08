@@ -80,7 +80,7 @@ class NameMLP(nn.Module):
         return self.net(x)
 
 
-EMBEDDING_BACKENDS = ("auto", "sentence-transformers", "fastembed")
+EMBEDDING_BACKENDS = ("auto", "sentence-transformers", "fastembed", "fast")
 
 
 @lru_cache(maxsize=None)
@@ -140,12 +140,96 @@ def get_fastembed_model(model_name: str = "intfloat/multilingual-e5-large",
     return model
 
 
+def mean_pooled_model(model_name: str, cache_dir: str | None = None) -> bool:
+    """Whether the sentence-transformers configuration of `model_name` pools
+    by the mean of the token embeddings and nothing else (as for E5), so that
+    the "fast" backend gives the same embeddings."""
+    import json
+    from huggingface_hub import hf_hub_download
+    try:
+        modules = json.load(open(hf_hub_download(
+            model_name, "modules.json", cache_dir=cache_dir)))
+        pool = [m for m in modules if m["type"].endswith("Pooling")]
+        if len(pool) != 1 or any(
+                not (m["type"].endswith(("Transformer", "Pooling",
+                                         "Normalize")))
+                for m in modules):
+            return False
+        cfg = json.load(open(hf_hub_download(
+            model_name, pool[0]["path"] + "/config.json",
+            cache_dir=cache_dir)))
+    except Exception:
+        return False
+    modes = [k for k, v in cfg.items()
+             if k.startswith("pooling_mode") and v is True]
+    return modes == ["pooling_mode_mean_tokens"]
+
+
+@lru_cache(maxsize=None)
+def get_fast_model(model_name: str, cache_dir: str | None = None) -> Any:
+    """Tokenizer and half-precision HuggingFace model on the GPU, cached."""
+    from transformers import AutoModel, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(model_name, cache_dir=cache_dir)
+    kw = dict(cache_dir=cache_dir, attn_implementation="sdpa")
+    try:  # transformers >= 4.56 names the argument dtype
+        model = AutoModel.from_pretrained(model_name, dtype=torch.float16,
+                                          **kw)
+    except TypeError:
+        model = AutoModel.from_pretrained(model_name,
+                                          torch_dtype=torch.float16, **kw)
+    model = model.to("cuda").eval()
+    return tok, model
+
+
+def embed_names_fast(names: Sequence[str],
+                     model_name: str = "intfloat/multilingual-e5-large",
+                     cache_dir: str | None = None,
+                     max_tokens: int = 65536) -> npt.NDArray[np.float32]:
+    """Embeddings on a GPU in half precision without padding.
+
+    The names are tokenized once and grouped by their exact number of
+    tokens, so that each batch has no padding and the mean of the token
+    embeddings needs no mask. On 3.3 million first names of the national
+    voter file this took under 5 minutes on a third of an A100, and the
+    embeddings had a cosine similarity of at least 0.99997 with those of
+    sentence-transformers in 32-bit floating point.
+    """
+    import torch.nn.functional as F
+    if not mean_pooled_model(model_name, cache_dir):
+        raise ValueError(
+            f"backend='fast' requires a sentence-transformers model pooled by "
+            f"the mean of the token embeddings; {model_name} is not (or its "
+            f"configuration could not be read). Use another backend.")
+    tok, model = get_fast_model(model_name, cache_dir)
+    max_len = min(int(getattr(tok, "model_max_length", 512)), 512)
+    ids = tok(list(names), add_special_tokens=True, truncation=True,
+              max_length=max_len)["input_ids"]
+    lens = np.fromiter((len(x) for x in ids), np.int64, len(ids))
+    out = np.empty((len(ids), model.config.hidden_size), np.float32)
+    with torch.inference_mode():
+        for L in np.unique(lens):
+            rows = np.flatnonzero(lens == L)
+            bs = max(256, min(8192, max_tokens // int(L)))
+            for s0 in range(0, len(rows), bs):
+                r = rows[s0:s0 + bs]
+                x = torch.tensor([ids[i] for i in r], device="cuda")
+                h = model(input_ids=x,
+                          attention_mask=torch.ones_like(x)).last_hidden_state
+                out[r] = F.normalize(h.float().mean(1), dim=1).cpu().numpy()
+    return out
+
+
 def resolve_backend(backend: str, model_name: str) -> str:
     """"auto": sentence-transformers on a GPU when one is available;
     otherwise fastembed when it provides the model; otherwise
-    sentence-transformers on the CPU."""
+    sentence-transformers on the CPU. "fast": embed_names_fast() on a GPU,
+    and as "auto" without one."""
     if backend not in EMBEDDING_BACKENDS:
         raise ValueError(f"backend must be one of {EMBEDDING_BACKENDS}")
+    if backend == "fast":
+        if torch.cuda.is_available():
+            return "fast"
+        backend = "auto"
     if backend != "auto":
         return backend
     if torch.cuda.is_available():
@@ -172,13 +256,16 @@ def embed_names(names: Sequence[str],
         model_name: HuggingFace model ID
         cache_dir: optional path to cache the model weights
         batch_size: encoding batch size
-        backend: "auto" (see resolve_backend()), "sentence-transformers" or
-            "fastembed".
+        backend: "auto" (see resolve_backend()), "sentence-transformers",
+            "fastembed" or "fast" (embed_names_fast() on a GPU, "auto"
+            without one).
 
     Returns:
         numpy array of shape (len(names), embedding_dim)
     """
     backend = resolve_backend(backend, model_name)
+    if backend == "fast":
+        return embed_names_fast(names, model_name, cache_dir)
     if backend == "fastembed":
         model = get_fastembed_model(model_name, cache_dir)
         out = np.asarray(list(model.embed(list(names), batch_size=batch_size)),

@@ -237,14 +237,18 @@ get_ebisg_module <- function() {
 #' with sentence-transformers on the CPU. The embeddings of the two backends
 #' agree to a cosine similarity above 0.9999. Set
 #' \code{options(wru.embedding.backend = "sentence-transformers")} or
-#' \code{"fastembed"} to fix the backend.
+#' \code{"fastembed"} to fix the backend. \code{"fast"} runs the model on a
+#' GPU in half precision with the names grouped by their number of tokens (no
+#' padding); it requires a model pooled by the mean of the token embeddings,
+#' such as E5, agrees with sentence-transformers to a cosine similarity of
+#' about 0.9999, and works as \code{"auto"} without a GPU.
 #'
 #' @param names Character vector of names to embed.
 #' @param transformer HuggingFace model ID (e.g.,
 #'   \code{"intfloat/multilingual-e5-large"}).
 #' @param cache_dir Optional cache directory for model weights.
-#' @param backend \code{"auto"}, \code{"sentence-transformers"} or
-#'   \code{"fastembed"}; defaults to the option \code{wru.embedding.backend},
+#' @param backend \code{"auto"}, \code{"sentence-transformers"},
+#'   \code{"fastembed"} or \code{"fast"}; defaults to the option \code{wru.embedding.backend},
 #'   or \code{"auto"}.
 #' @return A matrix of dimensions (length(names), embedding_dim).
 #' @keywords internal

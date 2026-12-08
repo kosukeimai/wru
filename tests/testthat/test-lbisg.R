@@ -88,6 +88,32 @@ test_that("lbisg_control sets and checks the options for K and the sensitivity a
   expect_error(lbisg_control(lambda = 1), "in \\[0, 1\\)")
 })
 
+test_that("lbisg_control presets set options that explicit arguments override", {
+  def <- lbisg_control()
+  expect_equal(def$preset, "default")
+  expect_equal(def$list.method, "mlp")
+  fast <- lbisg_control(preset = "fast")
+  expect_equal(fast$preset, "fast")
+  expect_equal(fast$list.method, "ridge")
+  expect_equal(fast$ridge.power, 0.5)
+  expect_equal(fast$cluster.method, "auto")
+  expect_equal(fast$embedding.backend, "fast")
+  expect_null(def$embedding.backend)
+  expect_error(lbisg_control(embedding.backend = "gpu"), "embedding.backend")
+  expect_equal(lbisg_control(preset = "fast", list.method = "mlp")$list.method,
+               "mlp")
+  expect_equal(lbisg_control(preset = "fast", ridge.power = 0.25)$ridge.power,
+               0.25)
+  expect_equal(lbisg_control(3, preset = "fast")$n.folds, 3)
+  expect_error(lbisg_control(preset = "other"))
+  # A plain list with a preset is expanded as by lbisg_control().
+  res <- lbisg_resolve_control(list(preset = "fast", n.folds = 3))
+  expect_equal(res$list.method, "ridge")
+  expect_equal(res$n.folds, 3)
+  expect_equal(lbisg_resolve_control(fast), fast)
+  expect_equal(lbisg_resolve_control(NULL), def)
+})
+
 test_that("lbisg_control sets and checks the training options", {
   ctl <- lbisg_control()
   expect_equal(ctl$max.epochs, 3)

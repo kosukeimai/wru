@@ -54,7 +54,10 @@ surname clusters are independent given group and geography.}
 selected for each name field by maximizing the held-out criterion
 \eqn{Q(K)}.}
 
-\item{control}{A list from \code{\link{lbisg_control}}.}
+\item{control}{A list from \code{\link{lbisg_control}}. Use
+\code{control = lbisg_control(preset = "fast")} for the faster setup
+(half-precision embeddings, ridge list scores, e-means); the section
+Presets of \code{\link{lbisg_control}} lists the options of each preset.}
 
 \item{verbose}{Print progress.}
 
