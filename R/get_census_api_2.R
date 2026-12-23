@@ -18,7 +18,7 @@
 #'  e.g., \code{"for=block:1213&in=state:47+county:015+tract:*"}.
 #' @param retry The number of retries at the census website if network interruption occurs.
 #' @return If successful, output will be an object of class \code{data.frame}. 
-#'  If unsuccessful, function prints the URL query that was constructed.
+#'  If the request fails after retries, the error includes the query without the API key.
 #'
 #' @examples
 #' \dontrun{try(get_census_api_2(data_url = "https://api.census.gov/data/2020/dec/pl",
@@ -42,21 +42,25 @@ get_census_api_2 <- function(
   
   api_call <- paste(data_url, 'key=', key, '&get=', get, '&', region, sep='')
   
-  dat_raw <- try(readLines(api_call, warn="F"))
+  # Connection warnings and errors can include the full URL, including the key.
+  read_query <- function() {
+    tryCatch(suppressWarnings(readLines(api_call, warn = FALSE)),
+             error = function(e) NULL)
+  }
 
-  while (inherits(dat_raw, "try-error") && (retry > 0)) {
+  dat_raw <- read_query()
+  while (is.null(dat_raw) && retry > 0) {
     message(paste("Try census server again:", data_url))
     Sys.sleep(1)
     retry <- retry - 1
-    dat_raw <- try(readLines(api_call, warn="F"))
+    dat_raw <- read_query()
   }
 
-  if (inherits(dat_raw, "try-error")) {
-    message("Data access failure at the census website, please try again by re-run the previous command")
-    stop(message(api_call))
-    return()
+  if (is.null(dat_raw)) {
+    stop("Census request failed: ", data_url, "get=", get, "&", region,
+         call. = FALSE)
   }
-  if (!inherits(dat_raw, "try-error") & "TRUE" %in% names(table(grepl("Invalid Key", dat_raw)))) {
+  if (any(grepl("Invalid Key", dat_raw))) {
     stop('Invalid Key: 
          A valid key must be included with each data API request. 
          You included a key with this request, however, it is not valid. 
