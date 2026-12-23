@@ -64,18 +64,19 @@ test_that("merge_names does not sweep user columns containing 'c_' into imputati
     },
     .package = "wru"
   )
-  ## "abc_def" contains the substring "c_"; an unanchored grep("c_") would treat
-  ## it as a dictionary probability column and coalesce its NA away.
   vf <- data.frame(
     surname = c("Smith", "Zzqqunmatched"),
     abc_def = c(10, NA_real_),
+    c_income = c(20, NA_real_),
     stringsAsFactors = FALSE
   )
   out <- merge_names(vf, namesToUse = "surname", name_source = "mixed",
-                     impute.missing = FALSE)
+                     impute.missing = TRUE)
 
-  expect_true(is.na(out$abc_def[out$surname == "Zzqqunmatched"]))
-  expect_equal(out$abc_def[out$surname == "Smith"], 10)
+  out <- out[match(vf$surname, out$surname), ]
+  expect_identical(out$abc_def, vf$abc_def)
+  expect_identical(out$c_income, vf$c_income)
+  expect_equal(out$c_whi_last, c(0.60, 0.60))
 })
 
 test_that("impute.missing = FALSE leaves unmatched names as NA, not populated (#162)", {

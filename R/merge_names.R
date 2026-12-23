@@ -296,8 +296,9 @@ merge_names <- function(voter.file, namesToUse, name_source = "mixed", year = "2
   ## When impute.missing is TRUE, fill unmatched names with the column mean.
   ## When FALSE, leave them as NA so callers can identify unmatched names (#162).
   if (impute.missing) {
-    impute.vec <- colMeans(df[, grep("^c_", names(df), value = TRUE)], na.rm = TRUE)
-    for (i in grep("^c_", names(df), value = TRUE)) {
+    prob_cols <- as.vector(outer(p_eth, name_types, paste, sep = "_"))
+    impute.vec <- colMeans(df[, prob_cols, drop = FALSE], na.rm = TRUE)
+    for (i in prob_cols) {
       df[, i] <- dplyr::coalesce(df[, i], impute.vec[i])
     }
   }
