@@ -207,3 +207,21 @@ test_that("return.unmatched flags last and first names independently (#105)", {
   expect_true(out$first_matched[out$first == "John"])
   expect_false(out$first_matched[out$first == "Zzqqunmatched"])
 })
+
+test_that("a missing surname does not match the surname Na", {
+  testthat::local_mocked_bindings(
+    load_name_dictionaries = function(...) {
+      list(first = NULL, middle = NULL, last = fixture_last_with_na())
+    },
+    .package = "wru"
+  )
+  vf <- data.frame(surname = c(NA_character_, "Na"))
+  out <- merge_names(vf, namesToUse = "surname", impute.missing = FALSE,
+                     return.unmatched = TRUE)
+
+  missing_name <- is.na(out$surname)
+  expect_false(out$last_matched[missing_name])
+  expect_true(is.na(out$c_asi_last[missing_name]))
+  expect_true(out$last_matched[!missing_name])
+  expect_equal(out$c_asi_last[!missing_name], 0.0001)
+})
