@@ -262,9 +262,8 @@ merge_names <- function(voter.file, namesToUse, name_source = "mixed", year = "2
   ## (~97% Asian in the voter-file dictionary). Treat those rows as unmatched so
   ## they are imputed (or left NA), not assigned "Na" probabilities (#162).
   for (nt in name_types) {
-    bad <- toupper(df[[paste0(nt, "name.match")]]) == "NA" &
-           toupper(df[[paste0(nt, "name.upper")]]) != "NA"
-    bad[is.na(bad)] <- FALSE
+    bad <- toupper(df[[paste0(nt, "name.match")]]) %in% "NA" &
+           !(toupper(df[[paste0(nt, "name.upper")]]) %in% "NA")
     if (any(bad)) df[bad, paste0(p_eth, "_", nt)] <- NA
   }
 
