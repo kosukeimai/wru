@@ -17,7 +17,7 @@
 #'  e.g., \code{"for=block:1213&in=state:47+county:015+tract:*"}.
 #' @param retry The number of retries at the census website if network interruption occurs.
 #' @return If successful, output will be an object of class \code{data.frame}.
-#'  If unsuccessful, function prints the URL query that caused the error.
+#'  If the request fails after retries, the error includes the query without the API key.
 #'
 #' @examples
 #' \dontrun{
